@@ -190,6 +190,13 @@ class WorkerRegistry:
     # -- lifecycle -----------------------------------------------------------
     def create(self, worker_id: str, scopes: Tuple[str, ...], *, now: Optional[float] = None) -> WorkerRecord:
         worker_id = _worker_id(worker_id)
+        # A bare string is iterable, so ``scopes="demo"`` used to be accepted
+        # and silently split into ('d', 'e', 'm', 'o') - four one-character
+        # scopes that never match a real scope name.  A worker with a scope that
+        # can never be granted is not a worker, and it hides the caller's
+        # mistake behind a plausible-looking record.
+        if not isinstance(scopes, tuple):
+            raise ConfigurationError("worker scopes must be a tuple of strings")
         if not scopes:
             raise ConfigurationError("a worker must hold at least one scope")
         for scope in scopes:

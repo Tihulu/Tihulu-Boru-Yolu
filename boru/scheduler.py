@@ -38,14 +38,21 @@ class AgentSpec:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip() or len(value) > 128:
                 errors.append(name + " must be a bounded non-empty string")
-        if not isinstance(self.capability_tags, tuple) or any(
-            not isinstance(i, str) or not i.strip() or len(i) > 64 for i in self.capability_tags
-        ):
-            errors.append("capability_tags must be a tuple of bounded non-empty strings")
-        if not isinstance(self.depends_on, tuple) or any(
-            not isinstance(i, str) or not i.strip() or len(i) > 128 for i in self.depends_on
-        ):
-            errors.append("depends_on must be a tuple of bounded task IDs")
+            # A NUL byte used to pass: the ids are only labels, but a label with
+            # a control character in it is the same identifier-laundering shape
+            # the rest of Boru Core refuses, and these ids reach the durable
+            # audit ledger.
+            elif any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                errors.append(name + " must not contain control characters")
+        for name, values, limit in (("capability_tags", self.capability_tags, 64),
+                                   ("depends_on", self.depends_on, 128)):
+            if not isinstance(values, tuple):
+                errors.append(name + " must be a tuple")
+                continue
+            for item in values:
+                if not isinstance(item, str) or not item.strip() or len(item) > limit \
+                        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+                    errors.append(name + " must be bounded, non-empty, control-free strings")
         if self.task_id in self.depends_on:
             errors.append("a task cannot depend on itself")
         if not isinstance(self.large_local_model, bool):

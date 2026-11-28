@@ -137,3 +137,27 @@ class RegistryTests(unittest.TestCase):
                                      expires_at=1.0).validate())
         self.assertEqual([], WorkerRecord(worker_id="w", scopes=("demo",), issued_at=1.0,
                                          expires_at=2.0).validate())
+
+
+class WorkerScopeShapeRegressions(unittest.TestCase):
+    """A bare string used to be silently split into one-character scopes."""
+
+    def build(self):
+        import shutil
+        import tempfile
+
+        root = tempfile.mkdtemp()
+        directory = os.path.join(root, "workers")
+        os.makedirs(directory)
+        os.chmod(directory, 0o700)
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        return WorkerRegistry(directory)
+
+    def test_a_bare_string_scope_list_is_refused(self):
+        with self.assertRaises(ConfigurationError):
+            self.build().create("wx", scopes="demo")
+
+    def test_a_tuple_of_bounded_scopes_still_works(self):
+        registry = self.build()
+        registry.create("wy", scopes=("demo", "text"))
+        self.assertEqual(("demo", "text"), registry.get("wy").scopes)

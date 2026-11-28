@@ -216,6 +216,33 @@ class ResourceProfileTests(unittest.TestCase):
         engine.close()
 
 
+class SpecValidationRegressions(unittest.TestCase):
+    """The control-character and tuple-coercion findings of this round."""
+
+    def test_control_characters_are_refused_in_spec_ids(self):
+        for bad in (dict(agent_id="a\x00b", task_id="t"),
+                    dict(agent_id="a", task_id="t\x00b"),
+                    dict(agent_id="a\x01b", task_id="t"),
+                    dict(agent_id="a", task_id="t\x7f")):
+            with self.assertRaises(PolicyViolation, msg=str(bad)):
+                AgentScheduler(Policy()).add(AgentSpec(**bad))
+
+    def test_control_characters_are_refused_in_tags_and_dependencies(self):
+        for bad in (dict(capability_tags=("te\x00xt",)),
+                    dict(depends_on=("t\x00x",)),
+                    dict(capability_tags=("",)),
+                    dict(depends_on=(5,))):
+            base = dict(agent_id="a", task_id="t")
+            base.update(bad)
+            with self.assertRaises(PolicyViolation, msg=str(bad)):
+                AgentScheduler(Policy()).add(AgentSpec(**base))
+
+    def test_a_plain_spec_still_validates(self):
+        scheduler = AgentScheduler(Policy())
+        scheduler.add(AgentSpec("a", "t", capability_tags=("text",), depends_on=()))
+        self.assertEqual(["t"], scheduler.tasks())
+
+
 if __name__ == "__main__":
     unittest.main()
 
