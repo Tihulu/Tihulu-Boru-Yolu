@@ -16,12 +16,18 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from ..errors import ConnectorDenied
+
+#: An OpenCode session id is an opaque token Boru receives from the server: it
+#: never contains a separator, a percent escape or whitespace (review finding D6).
+MAX_SESSION_ID_CHARS = 128
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class OpenCodeAdapter:
@@ -50,6 +56,14 @@ class OpenCodeAdapter:
         self._tls = parts.scheme == "https"
         self._host = host
         self._port = parts.port or (443 if self._tls else 80)
+        # D6: ``token_env`` was never validated, so ``token_env=12345`` survived
+        # construction and raised an untyped ``TypeError: str expected, not int``
+        # at request time.  The GitHub and GitLab providers both refuse the same
+        # shape up front, so this adapter now matches them.
+        if token_env is not None and (
+                not isinstance(token_env, str) or not token_env.strip()
+                or len(token_env) > 128 or "/" in token_env or "\x00" in token_env):
+            raise ValueError("token_env must be a bounded environment variable name")
         self.token_env = token_env
         self.last_session_id: Optional[str] = None
 
@@ -65,18 +79,36 @@ class OpenCodeAdapter:
 
     def prompt(self, session_id: str, text: str, *, timeout: float = 120.0) -> Dict[str, Any]:
         status, raw = self._exchange(
-            "POST", "/api/session/{}/prompt".format(session_id),
+            "POST", self._session_path(session_id) + "/prompt",
             {"text": text[:32 * 1024]}, timeout)
         return self._json(status, raw)
 
     def get_session(self, session_id: str, timeout: float = 10.0) -> Dict[str, Any]:
-        status, raw = self._exchange("GET", "/api/session/{}".format(session_id), None, timeout)
+        status, raw = self._exchange("GET", self._session_path(session_id), None, timeout)
         return self._json(status, raw)
 
     def interrupt(self, session_id: str, timeout: float = 10.0) -> Dict[str, Any]:
         status, raw = self._exchange(
-            "POST", "/api/session/{}/interrupt".format(session_id), {}, timeout)
+            "POST", self._session_path(session_id) + "/interrupt", {}, timeout)
         return self._json(status, raw)
+
+    @staticmethod
+    def _session_path(session_id: str) -> str:
+        """Build the request path for one session.
+
+        A session id is interpolated straight into the request path, so it is
+        the one value a caller controls that selects the *server-side* target.
+        ``../../admin`` and ``http://evil.test/x`` were both transmitted verbatim
+        (review finding D6); an OpenCode session id is an opaque, bounded,
+        percent-free token, so anything else is refused rather than forwarded.
+        """
+        if not isinstance(session_id, str):
+            raise ConnectorDenied("session_id must be a string")
+        if not session_id.strip() or len(session_id) > MAX_SESSION_ID_CHARS:
+            raise ConnectorDenied("session_id must be a bounded non-empty string")
+        if not SESSION_ID_RE.fullmatch(session_id):
+            raise ConnectorDenied("session_id is not an opaque identifier")
+        return "/api/session/" + session_id
 
     # -- bounded HTTP --------------------------------------------------------
     def _connect(self, remaining: float) -> http.client.HTTPConnection:

@@ -434,6 +434,18 @@ class BoruCore:
                 else:
                     self._fail(envelope, REASONS["invalid_reply"])
                 return self._summary(envelope)
+            except Exception:  # noqa: BLE001 - the dispatch path is the boundary
+                # The audit's caveat 12(a): ``dispatch`` translated only
+                # ``ProviderFailure``, so any *other* exception from a provider
+                # object escaped untranslated and left the task in RUNNING until
+                # ``recover()``.  A provider is an optional, owner-supplied
+                # component, and its failure must never leave a task in a state
+                # the owner has to repair by hand.
+                self.router.registry.mark_health(candidate.provider, candidate.model_id,
+                                                 "degraded", "provider_crashed")
+                self.audit.record("policy", envelope.task_id, "provider_unhandled", kind)
+                self._fail(envelope, REASONS["invalid_reply"])
+                return self._summary(envelope)
             # A reply reached the record step: the model answered on this path.
             self.router.registry.mark_tested(candidate.provider, candidate.model_id, self._clock())
             self._last_model[envelope.task_id] = (candidate.provider, candidate.model_id)

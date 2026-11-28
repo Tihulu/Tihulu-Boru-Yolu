@@ -128,6 +128,13 @@ class AuthorizationAttempt:
     #: or an ephemeral port when the configuration used port 0).
     redirect_port: int = 0
     listening: threading.Event = field(default_factory=threading.Event)
+    #: Set once the loopback listener has captured a code (D3).  One state
+    #: serves exactly one capture: the listener stops after the first response.
+    consumed: threading.Event = field(default_factory=threading.Event)
+    #: Set once the captured code has been exchanged (D3).  An authorization
+    #: code is single-use, so a second exchange of the same attempt is refused
+    #: rather than minting a second handle from one owner authorization.
+    spent: bool = False
 
 
 class OAuthFlow:
@@ -214,8 +221,10 @@ class OAuthFlow:
         try:
             if not response_seen.wait(timeout):
                 raise PolicyViolation("authorization timed out")
-        finally:
+            # Stop listening the moment one response arrives, so the same state
+            # cannot capture a second code (review finding D3).
             server.shutdown()
+        finally:
             server.server_close()
             thread.join(timeout=5)
         attempt.finished.set()
@@ -227,6 +236,13 @@ class OAuthFlow:
         code = captured.get("code", "")
         if not code:
             raise PolicyViolation("authorization code missing")
+        # D3: one state, one capture.  The listener used to keep serving after
+        # the first response, so a second redirect with the same state replaced
+        # the first captured code; the module's own docstring calls the state
+        # single-use.
+        if not attempt.finished.is_set() or attempt.consumed.is_set():
+            raise PolicyViolation("authorization attempt is already finished")
+        attempt.consumed.set()
         attempt.code = code
         return code
 
@@ -234,6 +250,14 @@ class OAuthFlow:
         """Exchange the code for a token and return an opaque handle."""
         if not attempt.code:
             raise PolicyViolation("no authorization code")
+        # D3: an authorization code is single-use.  Re-exchanging it used to
+        # POST the same code again and register a *second* handle from one
+        # owner authorization, which the module's docstring says cannot happen.
+        if not attempt.consumed.is_set():
+            raise PolicyViolation("authorization attempt was never completed")
+        if attempt.spent:
+            raise PolicyViolation("authorization code was already exchanged")
+        attempt.spent = True
         if self.config.client_secret_env:
             import os
 

@@ -34,10 +34,25 @@ MAX_BODY_VALUE_CHARS = 512
 
 
 def _check_control(value: str, label: str) -> None:
-    """Reject every control character, including NUL, inside a slot."""
+    """Reject every control, zero-width and format character inside a slot.
+
+    The C0/C1 range alone let a zero-width space through, so ``owner/repo\u200b``
+    and ``owner/repo`` were two distinct, visually identical references — the same
+    identifier laundering the rest of Boru Core already normalises for (review
+    finding D11).
+    """
     for character in value:
-        if ord(character) < 0x20 or ord(character) == 0x7F:
+        code = ord(character)
+        if code < 0x20 or code == 0x7F or 0x7F < code < 0xA0:
             raise ConnectorDenied("unsafe_" + label)
+        if character in _INVISIBLE_CHARS:
+            raise ConnectorDenied("unsafe_" + label)
+
+#: Zero-width, BOM and bidirectional-override characters: they carry no identity
+#: meaning and are used to make two distinct identifiers look alike (D11).
+_INVISIBLE_CHARS = frozenset(
+    chr(code) for code in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x202E, 0x202D)
+)
 
 #: Characters that must not appear inside a reference/branch/slot-without-slash.
 FORBIDDEN_SLASH_CHARS = FORBIDDEN_CHARS + ("/",)

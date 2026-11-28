@@ -128,6 +128,13 @@ class GitHubProvider(RepositoryProvider):
                                      self._path_for("list_workflows", slots), {},
                                      token)
         if status >= 300:
+            # D9: the ceiling used to be released when a call failed, so with
+            # max_calls=2 an unbounded number of *failing* calls were
+            # transmitted and each one freed its slot again.  A grant ceiling
+            # bounds the calls it authorises, not the ones that succeeded.
+            gid = getattr(grant, "grant_id", "")
+            with self._call_lock:
+                self._call_counts[gid] = self._call_counts.get(gid, 0) + 1
             raise ConnectorDenied("http_" + str(status))
         # Increment successful call counter
         gid = getattr(grant, "grant_id", "")
@@ -199,11 +206,13 @@ class GitHubProvider(RepositoryProvider):
         self._verify_response(operation, payload_snap or {}, raw)
         event_reason = "ok" if status < 300 else "http_" + str(status)
         gid = getattr(grant, "grant_id", "")
-        if status < 300:
-            # Successful call - increment counter
-            with self._call_lock:
-                self._call_counts[gid] = self._call_counts.get(gid, 0) + 1
-        else:
+        # D9: the ceiling used to count only *successful* calls, so with
+        # max_calls=2 nine FAILING calls were all transmitted and refused only
+        # afterwards.  A grant ceiling bounds the calls it authorises, not the
+        # ones that happened to succeed.
+        with self._call_lock:
+            self._call_counts[gid] = self._call_counts.get(gid, 0) + 1
+        if status >= 300:
             # Failed call - release the semaphore slot
             with self._call_lock:
                 sem = self._call_semaphores.get(gid)
@@ -583,11 +592,19 @@ class GitHubProvider(RepositoryProvider):
                    "Authorization": "Bearer " + token,
                    "User-Agent": "boru-connector"}
         req = urllib.request.Request(self._base_url + "/user", headers=headers)
+        # The identity call carries the owner's credential, so it must be subject
+        # to exactly the same no-redirect rule the repository-operation path
+        # already enforces: the default ``urlopen`` follows a 302 and re-sends
+        # the ``Authorization`` header to the redirect target, which delivers the
+        # token to a foreign host (review finding D1).
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.getcode(), resp.read()
+            with opener.open(req, timeout=timeout) as resp:
+                return resp.getcode(), self._read_bounded(resp)
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
+            if exc.code in (301, 302, 303, 307, 308):
+                raise ConnectorDenied("redirects_not_followed")
+            return exc.code, self._read_bounded(exc)
         except urllib.error.URLError as exc:
             raise ConnectorDenied("transport_" + str(exc.reason))
 

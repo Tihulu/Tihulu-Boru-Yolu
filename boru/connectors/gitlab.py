@@ -165,16 +165,12 @@ class GitLabProvider(RepositoryProvider):
         self._verify_response(operation, payload_snap or {}, raw)
         event_reason = "ok" if status < 300 else "http_" + str(status)
         gid = getattr(grant, "grant_id", "")
-        if status < 300:
-            # Successful call - increment counter
-            with self._call_lock:
-                self._call_counts[gid] = self._call_counts.get(gid, 0) + 1
-        else:
-            # Failed call - release the semaphore slot
-            with self._call_lock:
-                sem = self._call_semaphores.get(gid)
-                if sem:
-                    sem.release()
+        # D9: the ceiling used to count only *successful* calls, so with
+        # max_calls=2 nine FAILING calls were all transmitted and refused only
+        # afterwards.  A grant ceiling bounds the calls it authorises, not the
+        # ones that happened to succeed.
+        with self._call_lock:
+            self._call_counts[gid] = self._call_counts.get(gid, 0) + 1
         self._audit.append({"at": int(time.time()), "grant": grant.grant_id, "operation": operation,
                             "path_kind": "official_endpoint", "status": status,
                             "decision": "allow" if status < 300 else "deny", "reason": event_reason})
@@ -488,12 +484,22 @@ class GitLabProvider(RepositoryProvider):
             return self._transport("GET", "/api/v4/user", {})
         headers = {"Accept": "application/json", "Authorization": "Bearer " + token,
                    "User-Agent": "boru-connector"}
-        req = urllib.request.Request(self._base_url + "/user", headers=headers)
+        # D1: the identity call carries the owner's credential, so it is subject
+        # to the same no-redirect rule the repository path already enforces. The
+        # default ``urlopen`` follows a 302 and re-sends the ``Authorization``
+        # header to the redirect target, delivering the token to a foreign host.
+        # D2: the real endpoint is ``/api/v4/user`` — the injected-transport
+        # branch below and every test use it, so ``/user`` made every live
+        # GitLab identity verification fail with ``identity_endpoint_refused``.
+        req = urllib.request.Request(self._base_url + "/api/v4/user", headers=headers)
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.getcode(), resp.read()
+            with opener.open(req, timeout=timeout) as resp:
+                return resp.getcode(), self._read_bounded(resp)
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
+            if exc.code in (301, 302, 303, 307, 308):
+                raise ConnectorDenied("redirects_not_followed")
+            return exc.code, self._read_bounded(exc)
         except urllib.error.URLError as exc:
             raise ConnectorDenied("transport_" + str(exc.reason))
 

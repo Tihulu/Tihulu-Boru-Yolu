@@ -18,6 +18,12 @@ from typing import Any, Dict, List, Optional
 
 from ..errors import ConfigurationError
 
+#: Zero-width, BOM and bidirectional-override characters: they carry no identity
+#: meaning and are used to make two distinct identifiers look alike (D7).
+_INVISIBLE_CHARS = frozenset(
+    chr(code) for code in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x202E, 0x202D)
+)
+
 #: Bounded handle metadata: an unbounded provider, account or scope list could
 #: turn the owner-only metadata file into a slow-growing, unparseable record.
 MAX_PROVIDER = 64
@@ -123,8 +129,22 @@ class TokenVault:
     def register(self, handle: str, *, provider: str, account: str, scopes: tuple,
                  expires_at: Optional[float], security_level: str = "UNKNOWN",
                  now: Optional[float] = None) -> TokenHandle:
+        # D7: the handle was checked only for "non-empty, <=128 chars", so
+        # ``h\ntranslate``, ``h\u200b``, ``h/../h2`` and ``..`` were all
+        # accepted, and ``"abc"`` and ``"abc\u200b"`` were two distinct,
+        # coexisting, visually identical entries — the classic identifier
+        # laundering this repository normalises for result keys and connector
+        # slots.  ``_load`` already refuses the same shapes on the way in, so
+        # the two directions now agree.
         if not isinstance(handle, str) or not handle.strip() or len(handle) > 128:
             raise ConfigurationError("handle must be a bounded non-empty string")
+        if handle != handle.strip() or "/" in handle or "\\" in handle:
+            raise ConfigurationError("handle must be a bounded opaque identifier")
+        for character in handle:
+            code = ord(character)
+            if code < 0x20 or code == 0x7F or 0x7F < code < 0xA0 \
+                    or character in _INVISIBLE_CHARS:
+                raise ConfigurationError("handle must not carry invisible characters")
         provider = self._bounded(provider, MAX_PROVIDER, "provider")
         account = self._bounded(account, MAX_ACCOUNT, "account")
         cleaned = tuple(self._bounded(value, 64, "scope") for value in scopes)
@@ -132,7 +152,10 @@ class TokenVault:
             raise ConfigurationError("scopes must be a bounded set")
         expires_at = self._expiry(expires_at, now)
         if security_level not in ("UNKNOWN", "UNSUPPORTED", "REVOKED", "REFUSED"):
-            security_level = "UNKNOWN"
+            # D7: an out-of-domain level used to be silently coerced to
+            # "UNKNOWN" while the vault reported ``authenticated`` — a fail-open
+            # default.  ``_load`` refuses the same value, so register does too.
+            raise ConfigurationError("security level is not in the vault domain")
         entry = TokenHandle(handle=handle, provider=provider, account=account,
                             scopes=cleaned, expires_at=expires_at, security_level=security_level)
         self._handles[handle] = entry

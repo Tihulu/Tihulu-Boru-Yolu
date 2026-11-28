@@ -196,6 +196,7 @@ def snapshot_body(body: Any) -> Any:
         if isinstance(snap, _InvalidScalar):
             raise ConnectorDenied("body_invalid_scalar")
         raise ConnectorDenied("body_nested_too_deeply")
+    _reject_sentinels(snap, "body")
     return snap
 
 
@@ -211,10 +212,37 @@ def snapshot_payload(payload: Any) -> Any:
         if isinstance(snap, _InvalidScalar):
             raise ConnectorDenied("payload_invalid_scalar")
         raise ConnectorDenied("payload_nested_too_deeply")
+    _reject_sentinels(snap, "payload")
     return snap
 
 
 # --- Credential snapshot ---------------------------------------------------
+
+def _reject_sentinels(value: Any, label: str) -> None:
+    """Refuse a snapshot that carries a sentinel **anywhere** in its shape.
+
+    ``snapshot`` returns a sentinel for an over-deep, over-large, duplicate-key
+    or non-canonical value, and ``snapshot_body``/``snapshot_payload`` only
+    looked at the top-level one.  A nested sentinel was therefore kept inside
+    the snapshot and handed on, so ``snapshot_body({'a': <object>})`` returned a
+    tuple instead of raising (review finding D10).  It is neutralised today by
+    the slot type checks downstream, but the snapshot contract itself said
+    otherwise, and a check that only holds at the top level is not a check.
+    """
+    if isinstance(value, (_DepthExceeded, _TooLarge, _DuplicateKey, _InvalidScalar)):
+        raise ConnectorDenied(label + _SENTINEL_REASONS[type(value)])
+    if isinstance(value, tuple):
+        for item in value:
+            _reject_sentinels(item, label)
+
+
+_SENTINEL_REASONS = {
+    _DepthExceeded: "_too_deep",
+    _TooLarge: "_too_large",
+    _DuplicateKey: "_duplicate_key",
+    _InvalidScalar: "_invalid_scalar",
+}
+
 
 def credential_fingerprint(provider: str, token: Optional[str]) -> Optional[str]:
     """Stable SHA-256 of ``(provider, token)`` — never the token itself."""

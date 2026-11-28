@@ -4,10 +4,14 @@ import os
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from boru.connectors.base import Capability, Grant
 from boru.connectors.github import GitHubProvider
+from boru.connectors.gitlab import GitLabProvider
+from boru.connectors.polling import EventAllowlist, PollingSync
 from boru.connectors.scope import ACCOUNT_SCOPED, REPO_SCOPED, check_call, repository_matches
 from boru.errors import ConnectorDenied
 
@@ -195,6 +199,103 @@ class ProviderScopeTests(unittest.TestCase):
                     json.dumps({str(i): {"type": "string"} for i in range(20)})):
             with self.assertRaises(ValueError):
                 grant(input_declaration_json=bad)
+
+
+class ConnectorCredentialSafetyRegressions(unittest.TestCase):
+    """The connector findings of the provider/adapter audit."""
+
+    def test_a_redirect_never_carries_the_credential_across_hosts(self):
+        # D1: the identity path used the default urlopen opener, which follows a
+        # 302 and re-sends the Authorization header to the redirect target.  The
+        # repository path already refuses redirects; the identity path now does
+        # too, and the two must agree.
+        from boru.connectors.github import GitHubProvider
+
+        provider = GitHubProvider(base_url="https://api.github.com", token_env="GITHUB_TOKEN")
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-LEAK"}):
+            with mock.patch.object(provider, "_read_bounded", side_effect=lambda r: b"{}"):
+                # a 302 from the configured host must be refused, never followed
+                def opener_open(request, timeout=None):
+                    raise urllib.error.HTTPError(
+                        request.full_url, 302, "Found", {}, None)
+
+                with mock.patch("boru.connectors.github.urllib.request.build_opener") as builder:
+                    builder.return_value.open.side_effect = opener_open
+                    authenticated, reason = provider.verify_identity(
+                        "victim", timeout=1.0, token="tok-LEAK")
+                    self.assertFalse(authenticated)
+                    self.assertEqual("redirects_not_followed", reason)
+
+    def test_the_gitlab_identity_endpoint_is_the_real_one(self):
+        # D2: the real transport path used GitHub's "/user" while the injected
+        # transport and every test use "/api/v4/user", so a live GitLab identity
+        # check could never authorise.
+        from boru.connectors.gitlab import GitLabProvider
+
+        provider = GitLabProvider(base_url="https://gitlab.example.com", token_env="GITLAB_TOKEN")
+        seen = []
+
+        def transport(method, path, body):
+            seen.append((method, path))
+            return 200, b'{"id": 1}'
+
+        provider._transport = transport
+        # GitLab's real identity response carries a username field
+        def gitlab_transport(method, path, body):
+            seen.append((method, path))
+            return 200, b'{"username": "victim"}'
+
+        provider._transport = gitlab_transport
+        authenticated, reason = provider.verify_identity("victim", timeout=1.0, token="tok")
+        self.assertTrue(authenticated, reason)
+        self.assertEqual([("GET", "/api/v4/user")], seen)
+
+    def test_every_transmitted_call_counts_against_the_grant_ceiling(self):
+        # D9: the ceiling used to count only successful calls, so with
+        # max_calls=2 an unbounded number of *failing* calls were transmitted
+        # first.  A grant ceiling bounds the calls it authorises, not the ones
+        # that happened to succeed.
+        from boru.connectors.github import GitHubProvider
+
+        provider = GitHubProvider(base_url="https://api.github.com", token_env="GITHUB_TOKEN")
+        item = grant(max_calls=2, operations=("list_workflows",))
+        transmitted = []
+
+        def transport(method, path, body):
+            # the identity check answers; every operation call fails
+            if path.endswith("/user"):
+                return 200, b'{"login": "owner"}'
+            transmitted.append((method, path))
+            return 500, b""
+
+        provider._transport = transport
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}):
+            for _ in range(2):
+                with self.assertRaises(ConnectorDenied):
+                    provider.list_workflows_typed(item, {"repository": "owner/repo"})
+            # The third call is refused by the ceiling and never transmitted.
+            with self.assertRaises(ConnectorDenied):
+                provider.list_workflows_typed(item, {"repository": "owner/repo"})
+        self.assertEqual(2, len(transmitted))
+        self.assertEqual(2, provider._call_counts.get(item.grant_id, 0))
+
+    def test_zero_width_characters_are_refused_in_slots(self):
+        # D11: the C0/C1 range alone let a zero-width space through, so
+        # "owner/repo\u200b" and "owner/repo" were two distinct references.
+        from boru.connectors.scope import check_call
+
+        item = grant(operations=("read_file",), capabilities=(Capability.REPO_READ,))
+        with self.assertRaises(ConnectorDenied):
+            check_call(item, "read_file", {"repository": "owner/repo\u200b", "path": "a"},
+                       method=None, path="", default_method="GET")
+
+    def test_a_non_mapping_event_payload_is_refused_not_crashed(self):
+        # D5: dict(payload) ran before validate(), raising an untyped ValueError.
+        from boru.connectors.polling import PollingSync, EventAllowlist
+
+        sync = PollingSync(EventAllowlist(("push",)))
+        with self.assertRaises(ConnectorDenied):
+            sync.normalize([{"id": "1", "type": "push", "payload": "oops"}])
 
 
 if __name__ == "__main__":

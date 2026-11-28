@@ -54,6 +54,13 @@ MAX_EVENT_ID_LENGTH = 128
 MAX_EVENT_TYPE_LENGTH = 64
 
 
+#: Zero-width, BOM and bidirectional-override characters: they carry no identity
+#: meaning and are used to make two distinct identifiers look alike (D11).
+_INVISIBLE_CHARS = frozenset(
+    chr(code) for code in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x202E, 0x202D)
+)
+
+
 def event_id(value: Any) -> str:
     """The one event-id validator this module uses (N05).
 
@@ -67,8 +74,14 @@ def event_id(value: Any) -> str:
         raise ConnectorDenied("event_id_malformed")
     if not value or value.strip() != value or len(value) > MAX_EVENT_ID_LENGTH:
         raise ConnectorDenied("event_id_malformed")
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
-        raise ConnectorDenied("event_id_malformed")
+    for character in value:
+        code = ord(character)
+        # D11: the C0/C1 range alone let a zero-width space through, so
+        # ``ab`` and ``a\u200bb`` were two distinct, visually identical event
+        # ids — the identifier laundering the rest of the codebase normalises.
+        if code < 0x20 or code == 0x7F or 0x7F < code < 0xA0 \
+                or character in _INVISIBLE_CHARS:
+            raise ConnectorDenied("event_id_malformed")
     return value
 
 
@@ -202,10 +215,18 @@ class PollingSync:
             raw_type = entry.get("type")
             validated_type = self._validate_raw_type(raw_type)
 
+            # D5: ``dict(entry.get("payload") or {})`` ran *before* validate()
+            # could reject a non-mapping payload, so a well-formed-looking event
+            # raised an untyped ``ValueError: dictionary update sequence element
+            # #0 has length 1`` instead of the documented
+            # ``ConnectorDenied("events_malformed")``.
+            raw_payload = entry.get("payload")
+            if raw_payload is not None and not isinstance(raw_payload, Mapping):
+                raise ConnectorDenied("events_malformed")
             event = SyncEvent(
                 event_id=validated_id,
                 event_type=validated_type,
-                payload=dict(entry.get("payload") or {})
+                payload=dict(raw_payload or {})
             )
             if event.validate():
                 raise ConnectorDenied("events_malformed")

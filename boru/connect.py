@@ -93,6 +93,13 @@ def connect(args: argparse.Namespace) -> int:
         readiness = _readiness(config, args.vault_dir)
     except PolicyViolation as exc:
         return _fail(args, "not_ready", str(exc))
+    except ValueError as exc:
+        # ``urlsplit(...).port`` raises a bare ValueError for a port outside
+        # 0-65535, and it runs outside the configuration try/except above, so a
+        # hostile --redirect-uri crashed the owner's CLI with a traceback instead
+        # of the exit-2 configuration_error a well-formed bad port produces
+        # (review finding D4).
+        return _fail(args, "configuration_error", str(exc))
     vault = TokenVault(args.vault_dir)
     flow = OAuthFlow(config, vault=vault)
     url, attempt = flow.start()
