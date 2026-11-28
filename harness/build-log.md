@@ -3023,3 +3023,60 @@ checking the fixtures first avoided changing working code.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — CLI/dashboard/harness findings closed, CI green (head `7adf0bf`, run `46198348601`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`7decb5a..5164924..7adf0bf`. Remote head re-verified with `git ls-remote` →
+`7adf0bfbe9031b02a64113a6adc8385a2b0e5803`, identical to local.
+
+**The audit.** A fifth subagent audited `boru/cli.py`, `boru/dashboard.py`,
+`boru/doctor.py` and the four `boru/harness/*` modules, re-verifying every finding
+against a byte-identical pinned copy of the tree. **11 defects confirmed**, 10
+property families verified clean (no secret, token, env-var value, endpoint or
+private path in any subcommand's output; `--show-text` gating holds; every
+`--help` clean; the dashboard HTML escapes every interpolated value and carries
+CSP `default-src 'none'`; `doctor` discloses no path, cwd, env var, user or
+hostname; nothing in the TUI or review console decides without an owner).
+
+**All eleven closed (9 regression tests, 934 total).**
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D1 | an unusable `--state-dir` raised a raw `PermissionError`/`sqlite3.DatabaseError` traceback printing the absolute state path | untyped crash, in-repo today | create + connect + the schema probe are inside one typed guard |
+| D2 | the same for `--audit-dir` | untyped crash | the same translation, reporting its own file |
+| D3 | the deny floor was bypassable by splitting a flag cluster — `rm -r -f /` passed what `rm -rf /` refused | **deny-floor bypass** | both the original and a flag-cluster-joined view are matched; eleven enumerated gap commands added |
+| D4 | the review console called `sys.stdin.readline(PROMPT)` — `readline` takes a *size* — and swallowed the `TypeError` as EOF, so it could never decide anything and reported success | masked failure | the real stdin seam writes the prompt and reads without one; the injected seam keeps its documented shape |
+| D5 | an owner pattern of the catastrophic-backtracking shape made `policy-check` hang (×4 per 2 chars, effectively infinite at 1024) | ReDoS | that shape is refused rather than run |
+| D6 | dashboard `/review` had no Origin/Host check — loopback was treated as "authenticated owner" | forged owner decision | bound to a same-origin request: Host must name the socket's own address and port, any Origin must agree |
+| D7 | `MAX_CONNECTIONS` did not hold — four silent peers pinned every slot permanently and leaked a thread each | connection bound | per-connection idle timeout; the drain loop stops waiting |
+| D8 | socketserver tracebacks naming the absolute source path on the owner's console | disclosure | `handle_error` is a no-op |
+| D9 | the TUI rendered ledger reasons verbatim — terminal escape/title injection | identifier laundering + control chars | every rendered value goes through the render-safe truncation |
+| D10 | `verify` accepted `[{}]` as success evidence; its "sanitized at rest" check looked for five characters | claim audit gap | an empty row is not evidence; the check is the sanitizer's own alphabet |
+| D11 | `harness review` turned an unusable state directory into `0 accepted, 0 rejected` with exit 0 | masked failure | typed, path-free error and a non-zero exit |
+
+**Recorded honestly, not fixed:**
+* **D6's remaining half** — the page's own accept form still cannot submit, because
+  accepting a urlencoded body is what would open the CSRF hole the JSON
+  requirement currently blocks by accident. The fix needs both input parsing and
+  the Origin check, and it is a UI change beyond an audit fix.
+* **D3's reachability** — nothing in-tree executes commands or consults this floor
+  yet, so it is a latent defect in a pre-authorization filter, not a live sandbox
+  bypass. Recorded as latent rather than counted as closed-and-live.
+
+**One near-miss avoided:** my first hardening of the floor used an unanchored
+`passwd` command-word pattern, which refused `ln -sf /dev/null /etc/passwd` for a
+reason that was not the real one. The existing test caught it immediately; the
+pattern is now anchored to a command position.
+
+**F20 caught it again.** Run `46198176961` failed on the pin; re-pinned to
+`5164924…` with the 934-test count; run `46198348601` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **934 tests OK** (925 + 9);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
