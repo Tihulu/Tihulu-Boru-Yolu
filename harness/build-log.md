@@ -2601,3 +2601,64 @@ printed by the acceptance matrix.
   7 HOLD (owner run required); image acceptances recorded: 0`.
 - **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
   released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Scheduler, worker registry and durable store audited: verified clean (2/n subagent on policy+types)
+
+Continuing the autonomous audit into the three remaining security-critical
+primitives. **No defect found in any of the three** — the probes either came back
+clean or surfaced design decisions I verified against the existing test contract
+rather than "fixing" on intuition (the sixth review's own lesson: do not re-derive
+already-proven invariants, and do not change a design without authority).
+
+**`boru/scheduler.py`** — 4 probes:
+* a plan may hold more than ``max_agents`` logical agents (20 added to a
+  6-agent scheduler). **Not a defect**: the ceiling counts *concurrency*, and
+  ``acquire()`` refuses the 5th acquisition with ``lease refused:
+  logical_agent_limit``. The plan is a DAG.
+* the same ``agent_id`` on multiple ``task_id``s is accepted
+  (``AgentSpec("plan", "p1")`` and ``AgentSpec("plan", "p2")`` in the suite's own
+  fixtures). **Not a defect**, and checking first saved a wrong change: one
+  logical *role* runs several tasks; lease accounting counts task owners
+  (``agents_active`` 2 for two sharers) and ``release`` follows the owner.
+* a dependency cycle is **unconstructible**: ``add()`` requires every dependency
+  to already exist, so both construction orders fail with ``unknown dependency``.
+* a duplicate ``task_id`` is refused, and the constructor refuses
+  ``max_agents`` of ``0``/``7``/``True``/``"6"``.
+* eviction/release only ever touch Boru-owned leases: ``evict_idle()`` releases
+  the one owner Boru holds; ``agents_active`` is unchanged by eviction;
+  ``keep_model=True`` releases the agent and keeps the model per the profile;
+  ``release_all`` releases Boru-owned leases only; releasing an owner Boru never
+  leased is a no-op and leaves the count correct.
+
+**`boru/workers.py`** — the identity registry:
+* secrets are 64 hex characters (256-bit) and are never returned by any read
+  path: not in ``WorkerRecord`` attributes, ``repr``, or ``to_dict()``.
+* stored files are ``0600``; the directory refuses group- and world-writable
+  modes with a typed ``ConfigurationError``.
+* 12 hostile ids (``../escape``, ``a/b``, ``a\b``, ``C:\x``, ``..``, ``.``,
+  empty, whitespace, 200-char, NUL-bearing) are all refused.
+* the registry is bounded (``worker registry is full`` past the cap); revoke,
+  delete and a zero/negative ``now`` behave as documented.
+
+**`boru/store.py`** — the durable store:
+* state files and lock are ``0600``; group/world-writable and symlinked state
+  directories are refused.
+* idempotency holds; a different envelope under the same key raises
+  ``DuplicateTask``.
+* capacity is enforced by the explicit ``ensure_capacity()`` guard the callers
+  invoke (the existing ``test_capacity_limit`` asserts exactly that). My probe
+  bypassed that guard, which is the documented contract, not a bypass defect.
+* state legality is enforced at the **core layer** (``boru.state.can_transition``),
+  not the store: ``core.review()`` from ``QUEUED`` raises a typed
+  ``VerificationError: task is not awaiting review``, and ``QUEUED → DONE`` is
+  ``can_transition=False``. The store is deliberately a dumb compare-and-set.
+* hostile ``task_id`` strings (``../../escape``, ``a/b``, NUL) are stored as inert
+  row labels: ``task_id`` never becomes a filesystem path anywhere in the repo
+  (verified by grep across ``boru/``), and the store uses parameterized SQL.
+
+**Note recorded, not acted on:** two probes looked like defects until checked
+against the fixtures (`same agent_id across tasks`; ``submit()`` not enforcing
+``max_records``). Both are intentional contracts. This is the same trap the sixth
+review set — a test-level "inconsistency" that is really the documented design.
