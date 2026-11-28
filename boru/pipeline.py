@@ -22,7 +22,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from .audit import RejectionLedger
+from .audit import RejectionLedger, safe_identifier
 from .authorization import AuthorizationReceipt, derive_key
 from .broker import Broker, OperationRequest, ScopeAllowlist
 from .consent import ConsentStore
@@ -61,6 +61,16 @@ class DisclosurePipeline:
         authorization step happens over that authenticated surface instead of
         in-process, so the identity handshake is part of the tested path.
         """
+        # ``disclose`` is the public contract, and it is a typed denial, not an
+        # exception: an oversized identifier used to raise out of the ledger and
+        # take the whole call with it (review finding D8).  Bound the two
+        # identifier arguments here and deny, with a sanitized row recorded.
+        try:
+            safe_identifier(task_id, 128, "task_id")
+            safe_identifier(operation, 64, "operation")
+        except PolicyViolation:
+            self.ledger.record("disclosure", "unidentified_task", "malformed_request", "unspecified")
+            return "deny", {}, "malformed_request"
         if self.service_endpoint is not None:
             return self._disclose_over_service(task_id=task_id, operation=operation,
                                                alias=alias, fields=fields, recipient=recipient,
@@ -91,6 +101,19 @@ class DisclosurePipeline:
         return self._acquire_and_release(task_id=task_id, operation=operation, alias=alias,
                                          fields=fields, recipient=recipient, level=level,
                                          receipt=receipt, now=now)
+
+    def _grant_still_live(self, receipt: AuthorizationReceipt, *, now: Optional[float] = None) -> bool:
+        """True when the grant behind *receipt* is neither revoked nor expired.
+
+        Read-only: it must not consume the nonce, because the broker already
+        spent it when it authorised the receipt.  A grant that cannot be named
+        denies, so an absent grant is never treated as a wildcard.
+        """
+        try:
+            live = {row["grant_id"] for row in self.consent.active(now=_now(now))}
+        except Exception:
+            return False
+        return receipt.grant_id in live
 
     # -- loopback authorization ---------------------------------------------
     def _disclose_over_service(self, *, task_id: str, operation: str, alias: str,
@@ -183,6 +206,16 @@ class DisclosurePipeline:
         if record is None or record.validate():
             return "deny", {}, "worker_unavailable"
         secret = self.workers.secret_for(WORKER_ID) or ""
+        # A receipt is a capability: the HMAC proves who issued it and for what,
+        # and the expiry bounds its life, but neither carries revocation state.
+        # Between ``authorize`` and ``acquire`` the owner may have revoked the
+        # grant (or the worker), and a receipt already in hand would otherwise
+        # keep working for the rest of its TTL.  Liveness is re-checked here,
+        # read-only, so this is the last point before the resource is touched
+        # (review finding D6).
+        if not self._grant_still_live(receipt, now=now):
+            self.ledger.record("executor", task_id, "grant_revoked_before_acquire", operation)
+            return "deny", {}, "grant_revoked_before_acquire"
         executor = self._executor(secret)
         try:
             acquisition = executor.acquire(receipt, fields=fields, now=_now(now))

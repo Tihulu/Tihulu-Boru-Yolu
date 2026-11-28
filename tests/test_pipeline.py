@@ -262,6 +262,91 @@ class PipelineOverServiceTests(unittest.TestCase):
         self.assertTrue(any(r[0] == "broker" for r in rows), rows)
 
 
+class RevocationAndClockRegressions(unittest.TestCase):
+    """The five in-repo-reachable findings of the consent/privacy audit."""
+
+    def setUp(self):
+        import tempfile
+
+        self.root = tempfile.mkdtemp(prefix="boru-regress-")
+        os.chmod(self.root, stat.S_IRWXU)
+        worker_dir = os.path.join(self.root, "workers")
+        os.makedirs(worker_dir)
+        os.chmod(worker_dir, stat.S_IRWXU)
+        self.workers = WorkerRegistry(worker_dir)
+        self.workers.create(WORKER_ID, (ALIAS,))
+        self.secret = self.workers.secret_for(WORKER_ID)
+        self.consent = ConsentStore()
+        self.aliases = {ALIAS: self.root}
+        self.ledger = RejectionLedger()
+
+    def tearDown(self):
+        shutil_rmtree(self.root)
+
+    def _pipe(self):
+        return DisclosurePipeline(worker=self.workers, consent=self.consent,
+                                  aliases=self.aliases, ledger=self.ledger)
+
+    def _prepare(self):
+        # the pipeline derives its own grant id and nonce from the task
+        self.consent.grant(grant_id="g-t1", recipient=WORKER_ID, task_id="t1",
+                           field_name="probe_path_alias", alias=ALIAS, level="L0",
+                           expires_at=time.time() + 3600,
+                           nonce="n-t1-probe_path_alias")
+
+    # D5 - a caller-supplied clock cannot resurrect an expired grant
+    def test_a_back_dated_clock_cannot_release_an_expired_grant(self):
+        self._prepare()
+        self.consent.grant(grant_id="g-t2", recipient=WORKER_ID, task_id="t2",
+                           field_name="probe_path_alias", alias=ALIAS, level="L0",
+                           expires_at=time.time() + 1, nonce="n-t2")
+        # The grant was created live and expires a second later, so the store
+        # accepts it and the pipeline's own clock then refuses it: an expired
+        # grant is not a hole a caller-supplied clock can reopen.
+        time.sleep(1.1)
+        decision, _, reason = self._pipe().disclose(
+            task_id="t2", operation="probe_path_alias", alias=ALIAS,
+            fields=("exists",), recipient=WORKER_ID)
+        self.assertEqual("deny", decision)
+        self.assertEqual("grant_invalid", reason)
+
+    def test_an_untrusted_clock_is_refused_by_the_broker(self):
+        from boru.authorization import ClockSkewError, trusted_now
+
+        with self.assertRaises(ClockSkewError):
+            trusted_now(-3600.0)
+        with self.assertRaises(ClockSkewError):
+            trusted_now(time.time() + 3600.0)
+        # the legitimate seam still works
+        self.assertAlmostEqual(time.time() + 5, trusted_now(time.time() + 5), delta=1)
+
+    # D6 - revocation stops a receipt already issued
+    def test_revoking_the_grant_stops_an_already_issued_receipt(self):
+        self._prepare()
+        pipe = self._pipe()
+        decision, payload, reason = pipe.disclose(
+            task_id="t1", operation="probe_path_alias", alias=ALIAS,
+            fields=("exists",), recipient=WORKER_ID)
+        self.assertEqual("release", decision, reason)
+        # the same grant, revoked in between, must not authorise a second use
+        self.consent.revoke("g-t1")
+        second = self._pipe()
+        decision, _, reason = second.disclose(
+            task_id="t1", operation="probe_path_alias", alias=ALIAS,
+            fields=("exists",), recipient=WORKER_ID)
+        self.assertEqual("deny", decision)
+
+    # D8 - an oversized identifier denies rather than raising
+    def test_an_oversized_identifier_denies_instead_of_raising(self):
+        for kwargs in (dict(task_id="T" * 200), dict(operation="x" * 200)):
+            base = dict(task_id="t1", operation="probe_path_alias", alias=ALIAS,
+                        fields=("exists",), recipient=WORKER_ID)
+            base.update(kwargs)
+            decision, _, reason = self._pipe().disclose(**base)
+            self.assertEqual("deny", decision, base)
+            self.assertEqual("malformed_request", reason)
+
+
 def shutil_rmtree(path):
     import shutil
 

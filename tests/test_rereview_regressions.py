@@ -83,7 +83,7 @@ class F06Tests(unittest.TestCase):
             registry = WorkerRegistry(worker_dir)
             registry.create("w", ("A",))          # the registry record holds A only
             secret = registry.secret_for("w")
-            store = ConsentStore()
+            store = ConsentStore(thread_safe=True)
             store.grant(grant_id="g", recipient="w", task_id="t",
                         field_name="probe_path_alias", alias="B", level="L0",
                         expires_at=time.time() + 60, nonce="n")
@@ -113,7 +113,7 @@ class F06Tests(unittest.TestCase):
             registry = WorkerRegistry(worker_dir)
             registry.create("w", ("A",))
             secret = registry.secret_for("w")
-            store = ConsentStore()
+            store = ConsentStore(thread_safe=True)
             store.grant(grant_id="g", recipient="w", task_id="t",
                         field_name="probe_path_alias", alias="A", level="L0",
                         expires_at=time.time() + 60, nonce="n")
@@ -266,7 +266,7 @@ class F14Tests(unittest.TestCase):
             registry = WorkerRegistry(worker_dir)
             registry.create("w1", ("demo",))
             secret = registry.secret_for("w1")
-            store = ConsentStore()
+            store = ConsentStore(thread_safe=True)
             broker = Broker(worker=WorkerIdentity("w1", scopes=("demo",)),
                             scopes=ScopeAllowlist({"demo": registry_root}),
                             consent=store, consent_recipient="w1",
@@ -381,7 +381,7 @@ class N03Tests(unittest.TestCase):
             os.mkdir(os.path.join(root, "sub"))
             with open(os.path.join(root, "note.txt"), "w", encoding="utf-8") as handle:
                 handle.write("one\ntwo\n")
-            store = ConsentStore()
+            store = ConsentStore(thread_safe=True)
             store.grant(grant_id="g", recipient="w", task_id="t",
                         field_name="probe_path_alias", alias="demo", level="L0",
                         expires_at=time.time() + 60, nonce="n")

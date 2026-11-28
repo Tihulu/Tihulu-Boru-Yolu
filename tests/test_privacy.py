@@ -173,6 +173,75 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(PolicyViolation):
             consent.grant(**kwargs)
 
+    def test_private_keys_nested_in_a_released_value_are_refused(self):
+        # The field list is not the only sensitivity signal: a field named for
+        # an allowed level whose value is an object full of private keys was
+        # released verbatim (review finding D1).
+        gate = self.gate("MINIMUM_NECESSARY")
+        for nested in ({"api_key": "sk-live"}, {"raw_stdout": "raw"}, {"home_path": "/home/v"},
+                       {"API_KEY": "sk"}, {"api\u200bkey": "sk"}, {"api key": "sk"},
+                       {"Api Key": "sk"}, {"TOKEN": "sk"}, {"Secrets": "sk"},
+                       {"env": {"PATH": "/x"}}):
+            payload = {"status": nested}
+            request = DisclosureRequest(task_id="t1", recipient="cloud", level="L0",
+                                        fields=("status",), payload=payload)
+            decision, _, reason = gate.release(request)
+            self.assertEqual(GateDecision.DENY, decision, nested)
+            self.assertEqual("private_field_refused", reason)
+
+    def test_a_benign_value_still_releases(self):
+        gate = self.gate("MINIMUM_NECESSARY")
+        request = DisclosureRequest(task_id="t1", recipient="cloud", level="L0",
+                                    fields=("state", "exists"),
+                                    payload={"state": "ok", "exists": True})
+        decision, released, reason = gate.release(request)
+        self.assertEqual(GateDecision.RELEASE, decision)
+        self.assertEqual({"state": "ok", "exists": True}, released)
+
+    def test_classify_does_not_release_an_l2_excerpt_without_a_grant(self):
+        # classify() is the documented public gate: taking its released field
+        # names must not be a way around the owner grant (review finding D4).
+        gate = self.gate("SCOPED_APPROVED")
+        for payload in ({"excerpt": "private", "grant_id": "bogus", "nonce": "bogus"},
+                        {"excerpt": "private"},
+                        {"excerpt": "private", "grant_id": "bogus", "nonce": 5}):
+            request = DisclosureRequest(task_id="t1", recipient="cloud", level="L2",
+                                        fields=("excerpt",), payload=payload)
+            decision, fields, reason = gate.classify(request)
+            self.assertEqual(GateDecision.DENY, decision, payload)
+            self.assertEqual((), fields)
+
+    def test_every_denial_is_audited(self):
+        # The most sensitive denials were the ones with no ledger row (D3).
+        from boru.audit import RejectionLedger
+
+        ledger = RejectionLedger()
+        gate = self.gate("SCOPED_APPROVED", audit=ledger)
+        gate.release(DisclosureRequest(task_id="t1", recipient="cloud", level="L2",
+                                       fields=("excerpt",), payload={"excerpt": "x"}))
+        gate.release(DisclosureRequest(task_id="t1", recipient="cloud", level="L2",
+                                       fields=("excerpt",), payload={"excerpt": "x", "grant_id": "g",
+                                                                     "nonce": "n", "alias": "demo"}))
+        gate.release(DisclosureRequest(task_id="t1", recipient="cloud", level="L0",
+                                       fields=("state",),
+                                       payload={"state": {"api_key": "sk-live"}}))
+        reasons = {row["reason"] for row in ledger.recent(16)}
+        self.assertIn("consent_store_unavailable", reasons)
+        self.assertIn("private_field_refused", reasons)
+
+    def test_classify_does_not_spend_the_nonce_that_release_will_spend(self):
+        gate = self.gate("SCOPED_APPROVED")
+        consent = ConsentStore()
+        consent.grant(grant_id="g9", recipient="cloud", task_id="t1", field_name="excerpt",
+                      alias="demo", level="L2", expires_at=time.time() + 60, nonce="n9")
+        payload = {"excerpt": "short", "grant_id": "g9", "nonce": "n9", "alias": "demo"}
+        request = DisclosureRequest(task_id="t1", recipient="cloud", level="L2",
+                                    fields=("excerpt",), payload=payload)
+        gate.classify(request)
+        decision, released, reason = gate.release(request, consent)
+        self.assertEqual(GateDecision.RELEASE, decision)
+        self.assertEqual({"excerpt": "short"}, released)
+
     def test_level_definitions_are_typing_only(self):
         self.assertNotIn("raw_stdout", tuple(LEVEL_FIELDS["L0"]))
         for level in LEVEL_FIELDS:

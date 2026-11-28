@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .authorization import ClockSkewError, trusted_now
 from .errors import ConfigurationError, PolicyViolation
 
 SCHEMA_VERSION = 1
@@ -166,12 +167,18 @@ class RejectionLedger:
         subject = sanitize_identifier(subject, 128, "subject")
         reason = sanitize_identifier(reason, 64, "reason")
         detail_kind = sanitize_identifier(detail_kind, 64, "detail kind")
+        # The ledger records when something happened, not when a caller says it
+        # happened: a freely-supplied timestamp let an in-process caller make an
+        # entry lie about its own time (review finding D9).  It is now bounded
+        # to the same skew tolerance the authorization clock uses.
         if at is None:
             stamp = time.time()
-        elif isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at) or at <= 0:
-            raise ConfigurationError("at must be a finite positive timestamp")
         else:
-            stamp = float(at)
+            try:
+                stamp = trusted_now(at, label="at")
+            except ClockSkewError as exc:
+                raise ConfigurationError("at must be a finite timestamp near this "
+                                         "process's clock: " + str(exc)) from exc
         with self._guard:
             self._db.execute(
                 "INSERT INTO rejections(at, category, subject, reason, detail_kind) VALUES(?,?,?,?,?)",

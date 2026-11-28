@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .audit import safe_identifier
+from .authorization import ClockSkewError, trusted_now
 from .errors import ConfigurationError
 
 #: 3 adds global grant-id uniqueness (F12) and the alias binding (F03).
@@ -236,7 +237,13 @@ class ConsentStore:
             _binding(alias, MAX_ALIAS_LENGTH, "alias")
         except Exception:
             return False
-        stamp = _stamp(now, "now") if now is not None else time.time()
+        # The caller's clock is a seam, not an authority: a ``now`` far from
+        # this process's own clock used to be able to resurrect an expired
+        # grant (review finding D5).
+        try:
+            stamp = trusted_now(now)
+        except ClockSkewError:
+            return False
         with self._guard or _null():
             row = self._db.execute(
                 "SELECT level, expires_at, nonce, revoked, alias FROM grants"
@@ -288,6 +295,45 @@ class ConsentStore:
             self._db.execute("DELETE FROM used_nonces WHERE nonce = ?", (nonce,))
             return False
         return True
+
+    def is_live(self, *, grant_id: str, recipient: str, task_id: str, field_name: str,
+                alias: str, level: str = "L0", now: Optional[float] = None) -> bool:
+        """Read-only liveness of a grant.
+
+        The same bindings ``check`` enforces — recipient, task, field, alias,
+        expiry, revocation and level rank — but **without** consuming the
+        nonce, so a gate may ask "is there a grant behind this?" before the
+        spending call happens.  ``check`` remains the authorisation; this is
+        the precondition probe.
+        """
+        if level not in LEVELS:
+            return False
+        for name, value, limit in (("grant_id", grant_id, 128), ("task_id", task_id, 128),
+                                   ("field_name", field_name, 64), ("recipient", recipient, 64)):
+            try:
+                _identifier(value, limit, name)
+            except Exception:
+                return False
+        try:
+            _binding(alias, MAX_ALIAS_LENGTH, "alias")
+        except Exception:
+            return False
+        try:
+            stamp = trusted_now(now)
+        except ClockSkewError:
+            return False
+        with self._guard or _null():
+            row = self._db.execute(
+                "SELECT level, expires_at, alias, revoked FROM grants"
+                " WHERE grant_id = ? AND recipient = ? AND task_id = ? AND field_name = ?",
+                (grant_id, recipient, task_id, field_name)).fetchone()
+        if row is None or row["revoked"]:
+            return False
+        if stamp >= row["expires_at"]:
+            return False
+        if not row["alias"] or row["alias"] != alias:
+            return False
+        return LEVEL_RANK[level] <= LEVEL_RANK[row["level"]]
 
     def active(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         stamp = time.time() if now is None else _stamp(now, "now")

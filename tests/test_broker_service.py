@@ -101,5 +101,75 @@ class ServiceTests(unittest.TestCase):
             BrokerService(self.broker, self.registry, "w1", "")
 
 
+class ServiceWiringRegressions(unittest.TestCase):
+    """The two mis-wirings that used to crash the handler thread (finding D7)."""
+
+    def setUp(self):
+        import tempfile
+
+        self.root = tempfile.mkdtemp(prefix="boru-svc-")
+        os.chmod(self.root, stat.S_IRWXU)
+        worker_dir = os.path.join(self.root, "workers")
+        os.makedirs(worker_dir)
+        os.chmod(worker_dir, stat.S_IRWXU)
+        from boru.audit import RejectionLedger
+        from boru.broker import Broker, ScopeAllowlist, WorkerIdentity
+        from boru.consent import ConsentStore
+        from boru.workers import WorkerRegistry
+
+        self.registry = WorkerRegistry(worker_dir)
+        self.registry.create("w1", ("demo",))
+        self.secret = self.registry.secret_for("w1")
+        self.ledger = RejectionLedger()
+        thread_safe = ConsentStore(thread_safe=True)
+        self.broker = Broker(worker=WorkerIdentity("w1", scopes=("demo",)),
+                             scopes=ScopeAllowlist({"demo": self.root}),
+                             consent=thread_safe, consent_recipient="w1",
+                             registry=self.registry, worker_secret=self.secret,
+                             audit=self.ledger)
+        self.plain = ConsentStore()
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _broker_without_a_thread_safe_store(self):
+        from boru.broker import Broker, ScopeAllowlist, WorkerIdentity
+
+        return Broker(worker=WorkerIdentity("w1", scopes=("demo",)),
+                      scopes=ScopeAllowlist({"demo": self.root}),
+                      consent=self.plain, consent_recipient="w1",
+                      registry=self.registry, worker_secret=self.secret,
+                      audit=self.ledger)
+
+    def test_a_non_thread_safe_store_is_refused_at_construction(self):
+        # The handler runs on its own thread, so the default
+        # ``ConsentStore(thread_safe=False)`` raised an uncaught
+        # ``sqlite3.ProgrammingError`` and closed the socket with no reply.
+        with self.assertRaises(PolicyViolation):
+            BrokerService(self._broker_without_a_thread_safe_store(),
+                          self.registry, "w1", self.secret)
+
+    def test_a_broker_without_an_in_process_worker_denies(self):
+        # ``Broker(worker=None, ...)`` is constructible without a registry, and
+        # the service used to reach ``None.scopes`` inside its handler thread.
+        # It now refuses to build a service over such a broker.
+        from boru.broker import Broker, ScopeAllowlist
+
+        bare_root = tempfile.mkdtemp(prefix="boru-bare-")
+        try:
+            os.chmod(bare_root, stat.S_IRWXU)
+            anonymous = Broker(worker=None,
+                               scopes=ScopeAllowlist({"demo": bare_root}),
+                               consent=self.plain, consent_recipient="w1")
+            with self.assertRaises(PolicyViolation):
+                BrokerService(anonymous, self.registry, "w1", self.secret)
+        finally:
+            import shutil
+
+            shutil.rmtree(bare_root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,18 @@ class BoundedTaskQueue:
         return len(self._items) >= self.maxsize
 
     def put(self, envelope: TaskEnvelope) -> TaskEnvelope:
-        """Enqueue an envelope; raises QueueFull / DuplicateTask."""
+        """Enqueue an envelope; raises ContractError / QueueFull / DuplicateTask.
+
+        The envelope is validated on the way in rather than trusted: this
+        module's own contract is that Boru never accepts unbounded work, and a
+        queue that would admit a task whose id is empty or a million characters
+        long is not holding that contract.
+        """
+        if not isinstance(envelope, TaskEnvelope):
+            from .errors import ContractError
+
+            raise ContractError("queue accepts a TaskEnvelope only")
+        envelope.assert_valid()
         if self.full:
             raise QueueFull("queue is full ({} items)".format(self.maxsize))
         key = envelope.idempotency_key or envelope.task_id

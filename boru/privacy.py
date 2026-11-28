@@ -20,7 +20,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from .errors import PolicyViolation
 from .policy import DISCLOSURE_LEVELS
@@ -84,6 +84,48 @@ class DisclosureRequest:
         return errors
 
 
+#: Characters used to launder a key past an exact-match comparison; each
+#: becomes a separator so deleting one cannot fuse two halves into a new name.
+_LAUNDERING_CHARS = frozenset(
+    {chr(0x20), chr(0x9), chr(0xa), chr(0xd), chr(0x0), chr(0x200b), chr(0x200c),
+     chr(0x200d), chr(0xfeff), chr(0x202e), chr(0x2060)}
+)
+
+
+def _normalise_key(key: str) -> str:
+    """Fold a key to the spelling its author would write without tricks."""
+    folded = "".join(("_" if ch in _LAUNDERING_CHARS else ch) for ch in key)
+    return "_".join(part for part in folded.casefold().split("_") if part)
+
+
+def _is_private_key(key: str) -> bool:
+    """True when *key* names private host state, however it is spelled."""
+    return _normalise_key(key) in FORBIDDEN_RESULT_KEYS
+
+
+def _private_payload_keys(payload: Any, depth: int = 0) -> list:
+    """Every private-carrying key anywhere in *payload*, at any depth."""
+    found: list = []
+    if isinstance(payload, Mapping) and depth <= MAX_DEPTH:
+        for key, item in payload.items():
+            if isinstance(key, str) and _is_private_key(key):
+                found.append(key)
+            found.extend(_private_payload_keys(item, depth + 1))
+    return found
+
+
+def _live_probe(store: Any) -> Callable[..., bool]:
+    """Adapt ``ConsentStore.is_live`` to the argument shape ``classify`` uses."""
+    def probe(*, grant_id: str, recipient: str, task_id: str, field_name: str,
+              nonce: str, alias: str, level: str) -> bool:
+        # The nonce is deliberately not passed: this probe answers "is there a
+        # live grant?", never "has this nonce been spent?".
+        return store.is_live(grant_id=grant_id, recipient=recipient, task_id=task_id,
+                             field_name=field_name, alias=alias, level=level)
+
+    return probe
+
+
 def _value_error(value: Any, depth: int = 0) -> Optional[str]:
     """Reject anything that is not a bounded boolean, count or short enum string."""
     if depth > MAX_DEPTH:
@@ -106,6 +148,14 @@ def _value_error(value: Any, depth: int = 0) -> Optional[str]:
         for key, item in value.items():
             if not isinstance(key, str) or len(key) > 64:
                 return "object key is oversized"
+            # The key carries the sensitivity signal, not only the field list:
+            # ``{"status": {"api_key": ...}}`` was accepted because the outer
+            # name was allowlisted and the inner one was never looked at.  The
+            # recursive, normalising comparison is the one
+            # ``boru.types._is_private_key`` already uses for results; reuse it
+            # here rather than letting the two gates disagree (finding D1).
+            if _is_private_key(key):
+                return "private field is not releasable at any depth: " + key
             error = _value_error(item, depth + 1)
             if error:
                 return error
@@ -181,6 +231,23 @@ class ConsentStore:
             record["revoked"] = True
             record["expires_at"] = 0.0
 
+    def is_live(self, *, grant_id: str, recipient: str, task_id: str, field_name: str,
+                alias: str, level: str = "L0", now: Optional[float] = None) -> bool:
+        """Read-only liveness: the same bindings ``check`` enforces, minus the
+        nonce, so a gate may probe for a grant without spending it (D4)."""
+        record = self._grants.get(grant_id)
+        if record is None or record["revoked"]:
+            return False
+        if record["recipient"] != recipient or record["task_id"] != task_id \
+                or record["field_name"] != field_name:
+            return False
+        if not isinstance(alias, str) or not alias.strip() or record["alias"] != alias:
+            return False
+        stamp = now if now is not None else time.time()
+        if stamp >= record["expires_at"]:
+            return False
+        return LEVEL_RANK[level] <= LEVEL_RANK[record["level"]]
+
     def check(self, *, grant_id: str, recipient: str, task_id: str, field_name: str,
               nonce: str, alias: str, level: str = "L0", now: Optional[float] = None) -> bool:
         """A grant matches only if recipient, task, field, **alias**, expiry,
@@ -223,6 +290,12 @@ class DisclosureGate:
         self.disclosure_policy = policy_policy
         self.max_result_fields = max_result_fields
         self.allow_raw = bool(allow_raw)
+        # Read-only liveness probe, injected per call by ``release``.  It is
+        # ``None`` until a store is available, and a missing probe denies.
+        self._grant_probe: Optional[Callable[..., bool]] = None
+
+    def _set_grant_probe(self, probe: Optional[Callable[..., bool]]) -> None:
+        self._grant_probe = probe
 
     def classify(self, request: DisclosureRequest) -> Tuple[GateDecision, List[str], Optional[str]]:
         """Return (decision, released_field_names, reason)."""
@@ -231,16 +304,26 @@ class DisclosureGate:
             self._record(request, "malformed_request")
             return GateDecision.DENY, (), "malformed_request"
         if request.level == "L2" and self.disclosure_policy != "SCOPED_APPROVED":
+            self._record(request, "policy_requires_scoped_approved")
             return GateDecision.DENY, (), "policy_requires_scoped_approved"
         allowed = set(LEVEL_FIELDS[request.level])
         # Never release a private-carrying field, whatever the level.
         forbidden = set(request.fields) & FORBIDDEN_RESULT_KEYS
         if forbidden:
+            self._record(request, "private_field_refused")
+            return GateDecision.DENY, (), "private_field_refused"
+        # The payload is checked too, not only the requested field names: a
+        # field named for an allowed level whose *value* is an object full of
+        # private keys is exactly the shape that used to pass.
+        payload_keys = _private_payload_keys(request.payload)
+        if payload_keys:
             return GateDecision.DENY, (), "private_field_refused"
         unknown = [name for name in request.fields if name not in allowed]
         if unknown:
+            self._record(request, "field_not_allowed_for_level")
             return GateDecision.DENY, (), "field_not_allowed_for_level"
         if len(request.fields) > self.max_result_fields:
+            self._record(request, "max_result_fields_exceeded")
             return GateDecision.DENY, (), "max_result_fields_exceeded"
         for name in request.fields:
             if name not in request.payload:
@@ -249,10 +332,23 @@ class DisclosureGate:
             if error:
                 return GateDecision.DENY, (), "payload_rejected"
         if request.level == "L2":
+            # ``classify`` is the documented public gate, so it must apply the
+            # owner-grant precondition itself rather than leaving it to
+            # ``release``: a caller following the documented two-step API could
+            # otherwise take the released field names and publish the excerpt
+            # with no grant at all and nothing audited (finding D4).
             grant_id = request.payload.get("grant_id")
             nonce = request.payload.get("nonce")
             if not isinstance(grant_id, str) or not isinstance(nonce, str):
                 return GateDecision.DENY, (), "missing_grant"
+            if self._grant_probe is None:
+                return GateDecision.DENY, (), "consent_store_unavailable"
+            if not self._grant_probe(grant_id=grant_id, recipient=request.recipient,
+                                     task_id=request.task_id, field_name="excerpt",
+                                     nonce=nonce, alias=request.payload.get("alias", ""),
+                                     level=request.level):
+                self._record(request, "grant_invalid")
+                return GateDecision.DENY, (), "grant_invalid"
         return GateDecision.RELEASE, tuple(request.fields), ""
 
     def _record(self, request: DisclosureRequest, reason: str) -> None:
@@ -261,22 +357,40 @@ class DisclosureGate:
 
     def release(self, request: DisclosureRequest, consent: Optional[ConsentStore] = None,
                 now: Optional[float] = None) -> Tuple[GateDecision, Dict[str, Any], Optional[str]]:
-        """Release the minimum typed payload; anything else is refused."""
-        decision, fields, reason = self.classify(request)
-        if decision is not GateDecision.RELEASE:
-            self._record(request, reason)
-            return decision, {}, reason
-        payload = {name: request.payload[name] for name in fields}
-        if request.level == "L2":
-            grant_id = request.payload.get("grant_id")
-            nonce = request.payload.get("nonce")
-            if consent is None:
+        """Release the minimum typed payload; anything else is refused.
+
+        Every denial is audited, not only the malformed-request path: the most
+        sensitive refusals (a missing consent store, an invalid grant, a raw
+        release) are exactly the ones an owner most needs to see in the ledger
+        (review finding D3).
+        """
+        # ``classify`` is public, so the owner-grant precondition is applied
+        # there too; the probe is injected here because only this method is
+        # given the store (review finding D4).
+        # The probe is read-only (``is_live``), never the spending ``check``:
+        # classifying an L2 request must not consume the nonce that ``release``
+        # is about to spend, or a legitimate release would deny itself.
+        self._set_grant_probe(None if consent is None else _live_probe(consent))
+        try:
+            decision, fields, reason = self.classify(request)
+            if decision is not GateDecision.RELEASE:
+                self._record(request, reason)
+                return decision, {}, reason
+            payload = {name: request.payload[name] for name in fields}
+            if request.level == "L2" and consent is None:
+                self._record(request, "consent_store_unavailable")
                 return GateDecision.DENY, {}, "consent_store_unavailable"
-            if not consent.check(grant_id=grant_id, recipient=request.recipient,
-                                 task_id=request.task_id, field_name="excerpt", nonce=nonce,
-                                 alias=request.payload.get("alias", ""),
-                                 level=request.level, now=now):
+            if request.level == "L2" and not consent.check(
+                    grant_id=request.payload["grant_id"], recipient=request.recipient,
+                    task_id=request.task_id, field_name="excerpt",
+                    nonce=request.payload["nonce"], alias=request.payload.get("alias", ""),
+                    level=request.level, now=now):
+                self._record(request, "grant_invalid")
                 return GateDecision.DENY, {}, "grant_invalid"
-        if self.allow_raw:
-            return GateDecision.DENY, (), "raw_release_refused"
-        return GateDecision.RELEASE, payload, ""
+            if self.allow_raw:
+                self._record(request, "raw_release_refused")
+                return GateDecision.DENY, (), "raw_release_refused"
+            return GateDecision.RELEASE, payload, ""
+        finally:
+            self._set_grant_probe(None)
+

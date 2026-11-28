@@ -86,5 +86,20 @@ class QueueTests(unittest.TestCase):
                 BoundedTaskQueue(maxsize=bad)
 
 
+    def test_put_refuses_a_malformed_envelope(self):
+        # The module contract is that Boru never accepts unbounded work; a
+        # queue that would buffer a task whose id is empty or a million
+        # characters long is not holding it.
+        from boru.errors import ContractError
+
+        queue = BoundedTaskQueue()
+        for bad in (TaskEnvelope(task_id="", goal="g"),
+                    TaskEnvelope(task_id="x" * 500, goal="g"),
+                    TaskEnvelope(task_id="t", goal="   ")):
+            with self.assertRaises(ContractError, msg=repr(bad.task_id)[:40]):
+                queue.put(bad)
+        self.assertEqual(0, len(queue))
+
+
 if __name__ == "__main__":
     unittest.main()

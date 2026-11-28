@@ -36,6 +36,18 @@ class BrokerService:
             raise PolicyViolation("broker service must bind loopback only")
         if secret is not None and (not isinstance(secret, str) or not secret):
             raise PolicyViolation("a worker secret is required")
+        # The handler runs on its own thread, so the store behind the broker
+        # must be usable from more than one thread.  The default
+        # ``ConsentStore(thread_safe=False)`` opens its connection with
+        # ``check_same_thread=True`` and raises an uncaught
+        # ``sqlite3.ProgrammingError`` here, which closes the socket with no
+        # reply at all.  Refusing up front turns a crash into a construction
+        # error (review finding D7).
+        guard = getattr(getattr(broker, "consent", None), "_guard", None)
+        if guard is None:
+            raise PolicyViolation(
+                "broker service requires a thread-safe consent store; "
+                "build the broker on ConsentStore(thread_safe=True)")
         self.broker = broker
         self.registry = registry
         self.worker_id = worker_id
@@ -145,6 +157,12 @@ class BrokerService:
             return {"decision": "deny", "reason": "worker_invalid"}
         if not isinstance(body, dict):
             return {"decision": "deny", "reason": "malformed_request"}
+        template = getattr(self.broker, "worker", None)
+        if template is None:
+            # A broker without an in-process identity and without a registry
+            # cannot authenticate anything: it denies rather than crashing on
+            # ``None.scopes`` (review finding D7).
+            return {"decision": "deny", "reason": "worker_invalid"}
         try:
             target = body.get("target")
             level = body.get("level", "L0")
@@ -155,7 +173,7 @@ class BrokerService:
                 resource_alias=str(body.get("resource_alias", "")),
                 requester=str(body.get("requester", "")),
                 task_id=str(body.get("task_id", "")),
-                worker=self.broker.worker.__class__(worker_id, scopes=tuple(self.broker.worker.scopes)),
+                worker=template.__class__(worker_id, scopes=tuple(template.scopes)),
                 fields=tuple(str(f) for f in body.get("fields", ())),
                 nonce=str(body.get("nonce", "")),
                 grant_id=str(body.get("grant_id", "")),

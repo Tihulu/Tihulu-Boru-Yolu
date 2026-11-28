@@ -21,7 +21,40 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Sequence, Tuple
 
+import time
+
 from .errors import PolicyViolation
+
+#: How far a caller-supplied clock may sit from this process's own clock and
+#: still be believed for an expiry decision.  A test seam needs to nudge the
+#: clock by seconds; it must never be able to reach back an hour and resurrect a
+#: grant that has already expired (review finding D5).
+MAX_CLOCK_SKEW_SECONDS = 300.0
+
+
+class ClockSkewError(PolicyViolation):
+    """A caller-supplied clock is too far from the trusted one to be believed."""
+
+
+def trusted_now(now: Any = None, *, label: str = "now") -> float:
+    """Return a timestamp that cannot be used to resurrect an expired grant.
+
+    ``now`` is a test seam, not an authority: it is accepted only when it lies
+    within ``MAX_CLOCK_SKEW_SECONDS`` of this process's own clock.  Anything
+    further away — a negative offset reaching into the past, an inflated one
+    reaching into the future — raises ``ClockSkewError`` so the caller fails
+    closed instead of quietly extending a grant's life.
+    """
+    if now is None:
+        return time.time()
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise ClockSkewError(label + " must be a finite number")
+    reference = time.time()
+    if abs(float(now) - reference) > MAX_CLOCK_SKEW_SECONDS:
+        raise ClockSkewError(
+            label + " is more than {} seconds from this process's clock".format(
+                int(MAX_CLOCK_SKEW_SECONDS)))
+    return float(now)
 
 RECEIPT_REVISION = 1
 

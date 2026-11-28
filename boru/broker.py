@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .authorization import AuthorizationReceipt  # re-exported for callers
+from .authorization import AuthorizationReceipt, ClockSkewError, trusted_now
 from .audit import RejectionLedger, safe_identifier
 from .authorization import AuthorizationReceipt, derive_key, sign
 from .errors import PolicyViolation
@@ -290,7 +290,11 @@ class Broker:
         if reason:
             self.audit.record("broker", self._subject(request), reason, self._detail(request))
             return "deny", None, reason
-        stamp = time.time() if now is None else float(now)
+        try:
+            stamp = trusted_now(now)
+        except ClockSkewError as exc:
+            self.audit.record("broker", self._subject(request), "clock_untrusted", self._detail(request))
+            return "deny", None, "clock_untrusted"
         receipt = self._issue(request, stamp, fields=requested_fields)
         if receipt is None:  # pragma: no cover - defensive
             return "deny", None, "receipt_unavailable"
@@ -298,6 +302,12 @@ class Broker:
 
     def _check(self, request: OperationRequest, *, now: Optional[float], level: str,
                requested_fields: Sequence[str]) -> str:
+        # An untrusted clock is refused before any other check runs, so no
+        # downstream check can be reached with a resurrected expiry (D5).
+        try:
+            trusted_now(now)
+        except ClockSkewError:
+            return "clock_untrusted"
         alias = request.resource_alias
         if not isinstance(alias, str) or not alias.strip() or len(alias) > MAX_ALIAS:
             return "malformed_request"
