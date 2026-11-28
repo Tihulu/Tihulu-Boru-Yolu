@@ -418,9 +418,16 @@ class PolicyPanelTests(DashboardTests):
         self.assertIn("<dd>", body)
 
     def test_unknown_policy_is_not_invented(self):
+        # The status view reports the *whole* approved policy, not only the four
+        # axes: a projection that hid the guard rails and sizing limits made a
+        # save/load cycle silently widen them back to the defaults (finding D8).
         status, payload = self.get("/status")
         self.assertEqual(200, status)
         self.assertEqual(
             {"optimization_mode": "AUTO", "inference_scope": "LOCAL_ONLY",
-             "execution_profile": "LOCAL_ISOLATED", "disclosure_policy": "MINIMUM_NECESSARY"},
+             "execution_profile": "LOCAL_ISOLATED", "disclosure_policy": "MINIMUM_NECESSARY",
+             "cloud_shell_enabled": False, "cloud_shell_sandbox_required": True,
+             "cloud_shell_live_consent_required": True, "raw_tool_output_to_cloud": False,
+             "recipient_bound_consent_required": True, "max_result_fields": 4,
+             "max_agents": 6, "max_retries": 2, "cloud_fallback_enabled": False},
             payload["policy"])

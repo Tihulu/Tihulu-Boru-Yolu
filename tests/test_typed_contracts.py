@@ -161,5 +161,155 @@ class EnvelopePayloadBoundTests(unittest.TestCase):
             engine.close()
 
 
+class PayloadGateReviewRegressions(unittest.TestCase):
+    """The eight findings of the adversarial review of the typed contracts.
+
+    Every test below reproduces a probe the audit ran, in the form that made it
+    fail, and pins the fixed behaviour.  Nothing here is a restatement of a
+    property already covered above.
+    """
+
+    def _result(self, **overrides):
+        base = dict(task_id="t1", attempt_id="a1", status="completed", model_provider="mock",
+                    model_id="mock-text-v1", evidence_class="simulated", typed_result={"text": "hi"},
+                    usage_if_observed={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
+        base.update(overrides)
+        return AgentResult(**base)
+
+    # D1 - an out-of-range integer must fail typed, never crash the gate open.
+    def test_huge_integer_fails_typed_instead_of_overflow(self):
+        for huge in (10 ** 400, -(10 ** 400)):
+            for carrier in ("typed_result", "usage_if_observed"):
+                with self.assertRaises(ContractError, msg=carrier):
+                    self._result(status="failed", **{carrier: {"n": huge}}).assert_valid()
+        # the same path through the inbound direction
+        with self.assertRaises(ContractError):
+            AgentResult.from_dict(dict(task_id="t", attempt_id="a", status="failed",
+                                       typed_result={"n": 10 ** 400}))
+        self.assertEqual([], self._result(typed_result={"n": 0}).validate())
+
+    # D2 - the private-field gate cannot be laundered.
+    def test_laundered_private_keys_are_refused(self):
+        for key in ("raw_stdout ", " raw_stdout", "Raw_Stdout", "RAW_STDOUT",
+                    "api\u200bkey", "api_key\x00", "access_token", "credential_store",
+                    "environment_variables", "home_directory_path", "file_contents_list",
+                    "  raw_stderr  "):
+            for carrier in ("typed_result", "usage_if_observed"):
+                with self.assertRaises(ContractError, msg=repr(key)):
+                    self._result(status="failed", **{carrier: {key: "x"}}).assert_valid()
+        with self.assertRaises(ContractError):
+            self._result(status="failed",
+                         typed_result={"meta": {"API\u200bKEY": "x"}}).assert_valid()
+        # a legitimate key still passes, including the usage keys the contract
+        # itself produces
+        self.assertEqual([], self._result().validate())
+
+    # D3 - the inbound result direction is validated like the outbound one.
+    def test_result_from_dict_validates_and_refuses_pair_lists(self):
+        with self.assertRaises(ContractError):
+            AgentResult.from_dict(dict(task_id="t", attempt_id="a", status="completed",
+                                       model_provider="mock", model_id="m",
+                                       typed_result=[["api_key", "SECRET"]]))
+        for bad in (dict(task_id="t", attempt_id="a", status="bogus"),
+                    dict(task_id="t", attempt_id="a", status="completed",
+                         model_provider="m", model_id="m", schema_version=99),
+                    dict(task_id="t", attempt_id="a", status="completed",
+                         model_provider="m", model_id="m", disclosure_level="L9"),
+                    dict(task_id="t", attempt_id="a", status="completed",
+                         model_provider="m", model_id="m", evidence_refs="not-a-list")):
+            with self.assertRaises(ContractError, msg=str(bad)):
+                AgentResult.from_dict(bad)
+        restored = AgentResult.from_dict(self._result().to_dict())
+        self.assertEqual(self._result().to_dict(), restored.to_dict())
+
+    # D4 - the inbound envelope direction must not coerce.
+    def test_envelope_from_dict_refuses_coercible_fields(self):
+        for bad in (dict(task_id="t", goal="g", capability_tags="text"),
+                    dict(task_id="t", goal="g", capability_tags=5),
+                    dict(task_id="t", goal="g", allowed_agent_ids="a1"),
+                    dict(task_id="t", goal="g", payload="ab"),
+                    dict(task_id="t", goal="g", payload=[["api_key", "S"]])):
+            with self.assertRaises(ContractError, msg=str(bad)):
+                TaskEnvelope.from_dict(bad)
+
+    # D5 - the envelope refuses the cross-axis combination it can decide.
+    def test_cloud_shell_disclosure_and_remote_selection_refused_together(self):
+        with self.assertRaises(ContractError):
+            TaskEnvelope(task_id="t", goal="g", inference_scope="CLOUD_ALLOWED",
+                         execution_profile="CLOUD_SHELL_TRUSTED").assert_valid()
+        with self.assertRaises(ContractError):
+            TaskEnvelope(task_id="t", goal="g", disclosure_policy="SCOPED_APPROVED").assert_valid()
+        with self.assertRaises(ContractError):
+            TaskEnvelope(task_id="t", goal="g", selected_provider="openai",
+                         selected_model="gpt-x").assert_valid()
+        # a local provider is selectable under LOCAL_ONLY
+        self.assertEqual([], TaskEnvelope(
+            task_id="t", goal="g", selected_provider="mock",
+            selected_model="mock-text-v1").validate())
+
+    # D6 - child() is a gate, not a suggestion.
+    def test_child_is_a_validated_gate(self):
+        parent = TaskEnvelope(task_id="p", goal="g", requester_identity="owner")
+        for bad in (dict(nope=1), dict(token_budget=-5), dict(priority=10 ** 30),
+                    dict(parent_task_id="elsewhere"), dict(requester_identity="someone-else"),
+                    dict(consent_reference="forged"), dict(payload={"api_key": "x"})):
+            with self.assertRaises(ContractError, msg=str(bad)):
+                parent.child("c", "g", **bad)
+        child = parent.child("c", "g")
+        self.assertEqual("p", child.parent_task_id)
+        self.assertEqual("owner", child.requester_identity)
+        with self.assertRaises(ContractError):
+            TaskEnvelope(task_id="p", goal="g", token_budget=100).child("c", "g", token_budget=200)
+        restricted = TaskEnvelope(task_id="p", goal="g", allowed_agent_ids=("a1", "a2"))
+        self.assertEqual(("a1", "a2"), restricted.child("c", "g").allowed_agent_ids)
+
+    # D7 - every field is bounded and typed.
+    def test_unbounded_and_untyped_fields_are_refused(self):
+        base = dict(task_id="t", goal="g")
+        for bad in (dict(task_id="x" * 10 ** 6), dict(goal="x" * 10 ** 6),
+                    dict(requester_identity="x" * 10 ** 6),
+                    dict(idempotency_key="x" * 10 ** 6),
+                    dict(workflow_revision="not-an-int"),
+                    dict(parent_task_id={"o": 1}), dict(priority=10 ** 30),
+                    dict(max_parallel=10 ** 30), dict(max_attempts=10 ** 30),
+                    dict(token_budget=10 ** 30), dict(cost_budget_usd=10.0 ** 30)):
+            base.update(bad)
+            with self.assertRaises(ContractError, msg=str(bad)):
+                TaskEnvelope(**base).assert_valid()
+        for bad in (dict(evidence_refs=[{"a": 1}, None, 12]),
+                    dict(duration_ms=-10 ** 30),
+                    dict(duration_ms="soon"),
+                    dict(child_session_ref="x" * 500),
+                    dict(authorization_receipt_id={"id": 1})):
+            with self.assertRaises(ContractError, msg=str(bad)):
+                self._result(status="failed", **bad).assert_valid()
+        self.assertEqual([], self._result(status="failed", duration_ms=None).validate())
+
+    # D8 - a tightened policy survives a save/load cycle.
+    def test_policy_projection_is_not_lossy(self):
+        from boru.config import CoreConfig, ProviderConfig
+
+        config = CoreConfig(providers=(ProviderConfig(kind="mock"),), policy=Policy(
+            max_agents=1, max_retries=0, max_result_fields=1))
+        back = CoreConfig.from_dict(config.to_dict())
+        self.assertEqual(1, back.policy.max_agents)
+        self.assertEqual(0, back.policy.max_retries)
+        self.assertEqual(1, back.policy.max_result_fields)
+
+    # D9 - axis identity is not a caller-supplied comparison.
+    def test_hostile_string_subclass_cannot_answer_two_axes(self):
+        class Dual(str):
+            def __eq__(self, other):
+                return other == "CLOUD_ALLOWED" and str.__eq__(self, "LOCAL_ONLY")
+
+            def __hash__(self):
+                return str.__hash__(self)
+
+        with self.assertRaises(ContractError):
+            Policy(inference_scope=Dual("LOCAL_ONLY"))
+        self.assertEqual([], Policy(inference_scope="LOCAL_ONLY").validate())
+
+
 if __name__ == "__main__":
     unittest.main()
+

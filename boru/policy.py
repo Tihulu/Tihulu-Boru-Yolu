@@ -14,7 +14,7 @@ inference, execution or disclosure rights.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Tuple
 
 from .errors import ContractError
@@ -39,6 +39,19 @@ DISCLOSURE_LEVELS: Tuple[str, ...] = ("L0", "L1", "L2")
 # Providers that only run on the local host.  Remote providers must be declared
 # explicitly by the owner in the provider registry; Boru never guesses.
 LOCAL_PROVIDERS = frozenset({"jan", "mock"})
+
+#: The legal value set of each policy axis, consulted by exact membership.
+_AXIS_VALUES = {
+    "optimization_mode": frozenset(OPTIMIZATION_MODES),
+    "inference_scope": frozenset(INFERENCE_SCOPES),
+    "execution_profile": frozenset(EXECUTION_PROFILES),
+    "disclosure_policy": frozenset(DISCLOSURE_POLICIES),
+}
+
+
+def _names(cls) -> tuple:
+    """The declared field names of a dataclass, in declaration order."""
+    return tuple(f.name for f in fields(cls))
 
 
 @dataclass(frozen=True)
@@ -82,8 +95,15 @@ class Policy:
             ("execution_profile", self.execution_profile),
             ("disclosure_policy", self.disclosure_policy),
         ):
-            if not isinstance(value, str):
-                errors.append(name + " must be a string")
+            # Identity is decided by the exact runtime type and the exact
+            # value, never by a caller-supplied ``__eq__``: a ``str`` subclass
+            # that answers one axis question while claiming another would make
+            # ``validate()`` and ``allows_remote_inference()`` disagree (D9).
+            if type(value) is not str:
+                errors.append(name + " must be a plain string")
+                continue
+            if value not in _AXIS_VALUES[name]:
+                errors.append("unknown " + name)
         for name in (
             "cloud_shell_enabled",
             "cloud_shell_sandbox_required",
@@ -156,9 +176,11 @@ class Policy:
         )
 
     def as_dict(self) -> dict:
-        return {
-            "optimization_mode": self.optimization_mode,
-            "inference_scope": self.inference_scope,
-            "execution_profile": self.execution_profile,
-            "disclosure_policy": self.disclosure_policy,
-        }
+        """The complete policy projection.
+
+        Every field is written, not just the four axes: a projection that
+        omitted the guard rails and sizing limits made a save/load cycle
+        silently *widen* them back to the defaults, which is the opposite of
+        what an owner who tightened them asked for (review finding D8).
+        """
+        return {name: getattr(self, name) for name in _names(self)}

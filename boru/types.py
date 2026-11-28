@@ -15,6 +15,8 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from .errors import ContractError
 from .policy import (
+    CLOUD_SHELL_PROFILES,
+    LOCAL_PROVIDERS,
     DISCLOSURE_LEVELS,
     EXECUTION_PROFILES,
     INFERENCE_SCOPES,
@@ -23,6 +25,23 @@ from .policy import (
 )
 
 SCHEMA_VERSION = 1
+#: Identifier-shaped envelope fields are bounded so a hostile task file cannot
+#: push an unbounded string into the queue, the log or the store (finding D7).
+MAX_ENVELOPE_ID_CHARS = 128
+MAX_ENVELOPE_GOAL_CHARS = 4096
+MAX_ENVELOPE_PRIORITY = 1000
+MAX_ENVELOPE_PARALLEL = 64
+MAX_ENVELOPE_ATTEMPTS = 16
+MAX_ENVELOPE_REVISION = 1000
+#: The default result-field budget a caller passes when it has no policy value.
+DEFAULT_MAX_RESULT_FIELDS = 4
+#: A single attempt cannot run for more than a year of wall clock: a bounded
+#: duration keeps an absurd value out of the log and the budget ledger.
+MAX_DURATION_MS = 365 * 24 * 3600 * 1000
+#: Budget ceilings: a task cannot declare an astronomical spend limit that no
+#: real run could ever justify.
+MAX_TOKEN_BUDGET = 10 ** 9
+MAX_COST_BUDGET_USD = 10.0 ** 6
 #: Typed payloads are shallow and small: depth, keys and values are bounded so
 #: a nested structure cannot smuggle unbounded or private content through.
 MAX_RESULT_DEPTH = 2
@@ -61,6 +80,33 @@ FORBIDDEN_RESULT_KEYS = frozenset(
         "directory_listing",
         "process_list",
         "device_list",
+        # Documented confusable spellings of the same private facts. Naming
+        # them explicitly is what makes the normalising comparison in
+        # ``_is_private_key`` able to refuse ``access_token`` or
+        # ``credential_store`` rather than accept them as ordinary keys.
+        "access_token",
+        "auth_token",
+        "bearer_token",
+        "api_secret",
+        "secret",
+        "credentials",
+        "credential_store",
+        "environment_variables",
+        "environment_variable",
+        "env_vars",
+        "home_directory_path",
+        "home_directory_paths",
+        "file_contents_list",
+        "file_content",
+        "file_paths",
+        "stdout",
+        "stderr",
+        "output",
+        "log",
+        "logs",
+        "traceback",
+        "command_output",
+        "shell_output",
     }
 )
 
@@ -99,6 +145,31 @@ def _envelope_payload_error(payload: Any) -> Optional[str]:
     return None
 
 
+#: Characters that carry no identity meaning and are used to launder a key
+#: past an exact-match comparison: ASCII whitespace, NUL and the common
+#: zero-width / BOM / RTL-override code points.  Each becomes a separator so
+#: that deleting one cannot fuse two innocent halves into a new name.
+_LAUNDERING_CHARS = frozenset({chr(0x20), chr(0x9), chr(0xa), chr(0xd), chr(0x0), chr(0x200b), chr(0x200c), chr(0x200d), chr(0xfeff), chr(0x202e), chr(0x2060)})
+
+
+def _normalise_key(key: str) -> str:
+    """Fold a key to the spelling its author would write without tricks.
+
+    Laundering characters become separators, runs of separators collapse,
+    outer separators are dropped and the result is casefolded.  A trailing
+    space, a zero-width space inside a name and a trailing NUL therefore all
+    fold onto the plain lowercase spelling (finding D2).
+    """
+    folded = "".join(("_" if ch in _LAUNDERING_CHARS else ch) for ch in key)
+    parts = [part for part in folded.casefold().split("_") if part]
+    return "_".join(parts)
+
+
+def _is_private_key(key: str) -> bool:
+    """True when *key* names private host state, however it is spelled."""
+    return _normalise_key(key) in FORBIDDEN_RESULT_KEYS
+
+
 def _payload_error(value: Any, depth: int = 0) -> Optional[str]:
     """Reject anything that is not bounded, typed and free of private keys.
 
@@ -110,7 +181,11 @@ def _payload_error(value: Any, depth: int = 0) -> Optional[str]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        if not math.isfinite(value) or not 0 <= value <= MAX_PAYLOAD_INT:
+        # Bound the magnitude first and compare before converting: math.isfinite
+        # raises OverflowError on an int too large for a float, and a crash here
+        # would fail the whole payload gate open with an unhandled exception
+        # instead of a typed denial (review finding D1).
+        if not 0 <= value <= MAX_PAYLOAD_INT:
             return "count is out of the bounded range"
         return None
     if isinstance(value, float):
@@ -127,7 +202,7 @@ def _payload_error(value: Any, depth: int = 0) -> Optional[str]:
         for key, item in value.items():
             if not isinstance(key, str) or not key.strip() or len(key) > 64:
                 return "object key is oversized"
-            if key in FORBIDDEN_RESULT_KEYS:
+            if _is_private_key(key):
                 return "private field is not releasable at any depth: " + key
             error = _payload_error(item, depth + 1)
             if error:
@@ -169,12 +244,50 @@ def _reject_unknown(obj: Mapping[str, Any], allowed: Sequence[str], where: str) 
         raise ContractError(where + ": unknown field(s) " + ", ".join(unknown))
 
 
-def _check_str(value: Any, label: str, *, allow_empty: bool = False) -> str:
+def _check_str(value: Any, label: str, *, allow_empty: bool = False, limit: Optional[int] = None) -> str:
     if not isinstance(value, str):
         raise ContractError(label + " must be a string")
     if not allow_empty and not value.strip():
         raise ContractError(label + " must not be empty")
+    if limit is not None and len(value) > limit:
+        raise ContractError(label + " exceeds the bounded limit of " + str(limit) + " characters")
     return value
+
+
+def _check_bounded_int(value: Any, label: str, low: int, high: int) -> int:
+    """Type- and range-check an integer, including bool and non-finite inputs."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractError(label + " must be an integer")
+    if not low <= value <= high:
+        raise ContractError(label + " must be in {}..{}".format(low, high))
+    return value
+
+
+def _mapping(value: Any, label: str) -> dict:
+    """Accept only a real mapping; never coerce a pair-list into a dict."""
+    if not isinstance(value, Mapping):
+        raise ContractError(label + " must be a mapping")
+    for key in value:
+        if not isinstance(key, str) or not key.strip():
+            raise ContractError(label + " keys must be bounded non-empty strings")
+    return dict(value)
+
+
+def _str_tuple(value: Any, label: str) -> Tuple[str, ...]:
+    """Accept a sequence of bounded strings; refuse a bare string or a scalar."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ContractError(label + " must be a sequence of strings")
+    return tuple(
+        _check_str(item, label + " entries", limit=MAX_ENVELOPE_ID_CHARS)
+        for item in value
+    )
+
+
+def _check_optional_id(value: Any, label: str) -> Optional[str]:
+    """An optional identifier field: either absent or a bounded string."""
+    if value is None:
+        return None
+    return _check_str(value, label, limit=MAX_ENVELOPE_ID_CHARS)
 
 
 def _check_optional_positive(value: Any, label: str) -> Optional[float]:
@@ -218,15 +331,23 @@ class TaskEnvelope:
     def validate(self) -> list:
         """Return a list of contract violations; empty means well formed."""
         errors: list = []
-        for name, value in (
-            ("task_id", self.task_id),
-            ("goal", self.goal),
-            ("requester_identity", self.requester_identity),
+        for name, value, limit in (
+            ("task_id", self.task_id, MAX_ENVELOPE_ID_CHARS),
+            ("goal", self.goal, MAX_ENVELOPE_GOAL_CHARS),
+            ("requester_identity", self.requester_identity, MAX_ENVELOPE_ID_CHARS),
         ):
             try:
-                _check_str(value, name)
+                _check_str(value, name, limit=limit)
             except ContractError as exc:
                 errors.append(str(exc))
+        for name, value in (("idempotency_key", self.idempotency_key),
+                            ("parent_task_id", self.parent_task_id),
+                            ("consent_reference", self.consent_reference)):
+            if value is not None:
+                try:
+                    _check_optional_id(value, name)
+                except ContractError as exc:
+                    errors.append(str(exc))
         if self.complexity not in COMPLEXITY_LEVELS:
             errors.append("unknown complexity")
         if self.routing_mode not in OPTIMIZATION_MODES:
@@ -237,17 +358,48 @@ class TaskEnvelope:
             errors.append("unknown execution_profile")
         if self.disclosure_policy not in DISCLOSURE_POLICIES:
             errors.append("unknown disclosure_policy")
-        if isinstance(self.max_parallel, bool) or not isinstance(self.max_parallel, int) or self.max_parallel < 1:
-            errors.append("max_parallel must be a positive integer")
+        # Defence in depth, mirroring ``Policy.validate``: a cloud Shell profile
+        # is unconstructible without remote inference, and a task that claims
+        # one of them while refusing remote inference is refused here rather
+        # than being handed on as "well formed" (finding D5).  The full
+        # precondition set (sandbox, independent live consent) lives on the
+        # policy, which owns those switches; the envelope can only report the
+        # part of the combination it itself declares.
+        if self.execution_profile in CLOUD_SHELL_PROFILES and self.inference_scope != "CLOUD_ALLOWED":
+            errors.append("cloud Shell profile requires CLOUD_ALLOWED inference_scope")
+        if self.execution_profile in CLOUD_SHELL_PROFILES and self.disclosure_policy != "SCOPED_APPROVED":
+            errors.append("cloud Shell profile requires SCOPED_APPROVED disclosure_policy")
+        if self.disclosure_policy == "SCOPED_APPROVED" and not (
+                self.inference_scope == "CLOUD_ALLOWED"
+                and self.execution_profile in CLOUD_SHELL_PROFILES):
+            errors.append("SCOPED_APPROVED disclosure requires a cloud Shell profile")
+        # A remote provider cannot be selected by a task that refuses remote
+        # inference.  ``LOCAL_PROVIDERS`` is the authoritative local set, so the
+        # answer is decidable from the envelope alone (finding D5).
+        if self.inference_scope != "CLOUD_ALLOWED" and self.selected_provider is not None \
+                and self.selected_provider not in LOCAL_PROVIDERS:
+            errors.append(self.selected_provider + " is not a local provider under "
+                          + self.inference_scope)
+        for label, value, high in (
+            ("max_parallel", self.max_parallel, MAX_ENVELOPE_PARALLEL),
+            ("max_attempts", self.max_attempts, MAX_ENVELOPE_ATTEMPTS),
+            ("workflow_revision", self.workflow_revision, MAX_ENVELOPE_REVISION),
+            ("priority", self.priority, MAX_ENVELOPE_PRIORITY),
+        ):
+            low = 0 if label == "priority" else 1
+            try:
+                _check_bounded_int(value, label, low, high)
+            except ContractError as exc:
+                errors.append(str(exc))
         errors.extend(_string_tuple_errors(self.capability_tags, "capability_tags"))
         errors.extend(_string_tuple_errors(self.allowed_agent_ids, "allowed_agent_ids"))
-        if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int) or self.max_attempts < 1:
-            errors.append("max_attempts must be a positive integer")
-        if isinstance(self.priority, bool) or not isinstance(self.priority, int):
-            errors.append("priority must be an integer")
         try:
             _check_optional_positive(self.token_budget, "token_budget")
             _check_optional_positive(self.cost_budget_usd, "cost_budget_usd")
+            if self.token_budget is not None and self.token_budget > MAX_TOKEN_BUDGET:
+                errors.append("token_budget exceeds the bounded limit of " + str(MAX_TOKEN_BUDGET))
+            if self.cost_budget_usd is not None and self.cost_budget_usd > MAX_COST_BUDGET_USD:
+                errors.append("cost_budget_usd exceeds the bounded limit of " + str(MAX_COST_BUDGET_USD))
         except ContractError as exc:
             errors.append(str(exc))
         if self.deadline is not None:
@@ -291,9 +443,12 @@ class TaskEnvelope:
             if name not in obj:
                 raise ContractError("TaskEnvelope: missing " + name)
         kwargs = dict(obj)
-        kwargs["capability_tags"] = tuple(obj.get("capability_tags", ()))
-        kwargs["allowed_agent_ids"] = tuple(obj.get("allowed_agent_ids", ()))
-        kwargs["payload"] = dict(obj.get("payload", {}))
+        # Never coerce: ``tuple("text")`` yields ('t','e','x','t') and
+        # ``dict("ab")`` raises an untyped ValueError, both on the documented
+        # untrusted-JSON entry point (finding D4).
+        kwargs["capability_tags"] = _str_tuple(obj.get("capability_tags", ()), "capability_tags")
+        kwargs["allowed_agent_ids"] = _str_tuple(obj.get("allowed_agent_ids", ()), "allowed_agent_ids")
+        kwargs["payload"] = _mapping(obj.get("payload", {}), "payload")
         envelope = cls(**kwargs)  # type: ignore[arg-type]
         envelope.assert_valid()
         return envelope
@@ -301,6 +456,12 @@ class TaskEnvelope:
     #: Axes a child task may never override: permission is inherited, never widened.
     _PROTECTED_AXES = frozenset(
         {"routing_mode", "inference_scope", "execution_profile", "disclosure_policy"}
+    )
+    #: Lineage and accountability fields: a child inherits them from its parent
+    #: and can never rewrite them, or a derived task could claim another
+    #: requester, another consent reference or another parentage.
+    _PROTECTED_LINEAGE = frozenset(
+        {"parent_task_id", "requester_identity", "consent_reference"}
     )
 
     def child(self, task_id: str, goal: str, **overrides: Any) -> "TaskEnvelope":
@@ -313,6 +474,13 @@ class TaskEnvelope:
         widened = sorted(self._PROTECTED_AXES & set(overrides))
         if widened:
             raise ContractError("child task may not override policy axes: " + ", ".join(widened))
+        forged = sorted(self._PROTECTED_LINEAGE & set(overrides))
+        if forged:
+            raise ContractError("child task may not override lineage fields: " + ", ".join(forged))
+        unknown = sorted(set(overrides) - set(_names(TaskEnvelope)))
+        if unknown:
+            # A bare keyword would otherwise surface as an untyped TypeError.
+            raise ContractError("unknown child override(s): " + ", ".join(unknown))
         for name in ("token_budget", "cost_budget_usd", "max_parallel", "max_attempts"):
             if name in overrides and overrides[name] is not None:
                 current = getattr(self, name)
@@ -329,9 +497,16 @@ class TaskEnvelope:
             token_budget=self.token_budget,
             cost_budget_usd=self.cost_budget_usd,
             requester_identity=self.requester_identity,
+            consent_reference=self.consent_reference,
+            allowed_agent_ids=self.allowed_agent_ids,
         )
         base.update(overrides)
-        return TaskEnvelope(task_id=task_id, goal=goal, **base)
+        child = TaskEnvelope(task_id=task_id, goal=goal, **base)
+        # The returned child is itself a valid envelope: a malformed override
+        # raises here instead of producing a task the queue would have to
+        # reject later (finding D6).
+        child.assert_valid()
+        return child
 
 
 @dataclass(frozen=True)
@@ -356,7 +531,7 @@ class AgentResult:
     error_message: Optional[str] = None
     schema_version: int = SCHEMA_VERSION
 
-    def validate(self, max_result_fields: int = 4) -> list:
+    def validate(self, max_result_fields: int = DEFAULT_MAX_RESULT_FIELDS) -> list:
         errors: list = []
         for name, value in (("task_id", self.task_id), ("attempt_id", self.attempt_id)):
             try:
@@ -383,13 +558,30 @@ class AgentResult:
             errors.append("usage_if_observed rejected: " + usage_error)
         if len(self.typed_result) > max_result_fields:
             errors.append("typed_result exceeds max_result_fields")
+        for index, ref in enumerate(self.evidence_refs):
+            try:
+                _check_str(ref, "evidence_refs[{}]".format(index), limit=MAX_ENVELOPE_ID_CHARS)
+            except ContractError as exc:
+                errors.append(str(exc))
+        if self.duration_ms is not None:
+            try:
+                _check_bounded_int(self.duration_ms, "duration_ms", 0, MAX_DURATION_MS)
+            except ContractError as exc:
+                errors.append(str(exc))
+        for name, value in (("child_session_ref", self.child_session_ref),
+                            ("authorization_receipt_id", self.authorization_receipt_id)):
+            if value is not None:
+                try:
+                    _check_optional_id(value, name)
+                except ContractError as exc:
+                    errors.append(str(exc))
         if self.schema_version != SCHEMA_VERSION:
             errors.append("unsupported schema_version")
         if self.redaction_policy_revision != SCHEMA_VERSION:
             errors.append("unsupported redaction_policy_revision")
         return errors
 
-    def assert_valid(self, max_result_fields: int = 4) -> None:
+    def assert_valid(self, max_result_fields: int = DEFAULT_MAX_RESULT_FIELDS) -> None:
         errors = self.validate(max_result_fields)
         if errors:
             raise ContractError("; ".join(errors))
@@ -412,7 +604,14 @@ class AgentResult:
         if missing:
             raise ContractError("AgentResult: missing field(s) " + ", ".join(missing))
         kwargs = dict(obj)
-        kwargs["evidence_refs"] = tuple(obj.get("evidence_refs", ()))
-        kwargs["typed_result"] = dict(obj.get("typed_result", {}))
-        kwargs["usage_if_observed"] = dict(obj.get("usage_if_observed", {}))
-        return cls(**kwargs)  # type: ignore[arg-type]
+        # The inbound direction is validated exactly like the outbound one: a
+        # pair-list smuggled in as ``typed_result`` would otherwise be coerced
+        # by ``dict(...)`` and a forbidden key would ride straight past the
+        # privacy gate (finding D3).  ``TaskEnvelope.from_dict`` already does
+        # this; the result contract is now symmetric with it.
+        kwargs["evidence_refs"] = _str_tuple(obj.get("evidence_refs", ()), "evidence_refs")
+        kwargs["typed_result"] = _mapping(obj.get("typed_result", {}), "typed_result")
+        kwargs["usage_if_observed"] = _mapping(obj.get("usage_if_observed", {}), "usage_if_observed")
+        result = cls(**kwargs)  # type: ignore[arg-type]
+        result.assert_valid()
+        return result

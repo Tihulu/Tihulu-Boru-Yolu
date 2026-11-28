@@ -3,7 +3,7 @@ import unittest
 
 from boru.config import CoreConfig, ProviderConfig
 from boru.core import BoruCore
-from boru.errors import PolicyViolation, StoreError
+from boru.errors import ContractError, PolicyViolation, StoreError
 from boru.policy import Policy
 from boru.registry import ModelRecord, ModelRegistry
 from boru.store import TaskStore
@@ -88,12 +88,29 @@ class DispatchTests(RecordingProvider):
 
     def test_policy_mismatch_rejected_before_dispatch(self):
         engine = core()
+        # Each envelope is *internally* well formed (a cloud Shell profile, a
+        # scoped disclosure and remote inference are one consistent set) yet
+        # every one of them disagrees with the owner-approved LOCAL_ONLY policy.
+        inconsistent = TaskEnvelope(task_id="t0", goal="g",
+                                    inference_scope="CLOUD_ALLOWED",
+                                    execution_profile="CLOUD_SHELL_TRUSTED",
+                                    disclosure_policy="SCOPED_APPROVED")
         for bad in (TaskEnvelope(task_id="t1", goal="g", inference_scope="CLOUD_ALLOWED"),
                     TaskEnvelope(task_id="t2", goal="g", execution_profile="HYBRID_PRIVATE"),
-                    TaskEnvelope(task_id="t3", goal="g", disclosure_policy="SCOPED_APPROVED"),
-                    TaskEnvelope(task_id="t4", goal="g", routing_mode="ECONOMY")):
+                    TaskEnvelope(task_id="t4", goal="g", routing_mode="ECONOMY"),
+                    inconsistent):
             with self.assertRaises(PolicyViolation):
                 engine.submit(bad)
+        self.assertEqual([], engine.store.queued())
+        engine.close()
+
+    def test_internally_inconsistent_envelope_refused_by_the_contract(self):
+        # A scoped disclosure on its own is a *contract* inconsistency, not a
+        # policy disagreement: the envelope refuses it before the policy is
+        # ever consulted, and still nothing reaches the queue.
+        engine = core()
+        with self.assertRaises(ContractError):
+            engine.submit(TaskEnvelope(task_id="t3", goal="g", disclosure_policy="SCOPED_APPROVED"))
         self.assertEqual([], engine.store.queued())
         engine.close()
 
@@ -115,11 +132,19 @@ class DispatchTests(RecordingProvider):
         engine.close()
 
     def test_manual_unknown_provider_rejected(self):
+        # A remote provider under a LOCAL_ONLY scope is refused by the envelope
+        # contract itself, before the core is reached; a local provider that the
+        # registry does not know is refused by the core's own check.  Both are
+        # refusals, and neither queues anything.
         policy = Policy(optimization_mode="MANUAL")
         engine = core(policy=policy)
-        with self.assertRaises(PolicyViolation):
+        with self.assertRaises(ContractError):
             engine.submit(TaskEnvelope(task_id="t1", goal="g", routing_mode="MANUAL",
                                        selected_provider="nowhere", selected_model="x"))
+        with self.assertRaises(PolicyViolation):
+            engine.submit(TaskEnvelope(task_id="t1", goal="g", routing_mode="MANUAL",
+                                       selected_provider="jan", selected_model="x"))
+        self.assertEqual([], engine.store.queued())
         engine.close()
 
     def test_capability_restricted_to_text(self):
