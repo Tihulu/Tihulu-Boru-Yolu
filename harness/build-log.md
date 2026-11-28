@@ -3193,3 +3193,73 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Fourteen install/pilot/evidence findings closed, CI green (head `2f171f5`, run `46201914530`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`ec9788d..119f6fb..2f171f5`. Remote head re-verified with `git ls-remote` →
+`2f171f549ad67bb81561768b863f12e42a3f2c2d`, identical to local.
+
+**The audit.** A seventh subagent probed `scripts/` with fifteen probe scripts.
+Install and uninstall were **never run against the real host** — every
+destructive test ran inside a tempdir with `--target/--state-dir/--bin-dir`
+overrides or against a `copytree` copy. **14 defects confirmed**, 14 properties
+verified clean.
+
+**The two highest-value findings were architectural, not typographic.**
+`install_boru.sh` had **no path guard at all** while `uninstall_boru.sh` had one,
+and the uninstaller's guard was a **string blacklist** rather than a
+normalization check — so the installer that should be safe deleted anything, and
+the uninstaller that claimed to only delete Boru-owned paths was defeated by
+`..`. The launcher-heredoc injection (D1) turned any quoted path into persistent
+code execution, and it was the one defect that survived a *successful* install
+rather than failing loudly.
+
+**All fourteen closed (5 regression tests, 939 total).**
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D1 | the launcher's install path was written into a double-quoted `sh` assignment, so a quote in `--target` became commands that ran on every `boru` invocation | **persistent command injection** | single-quoted, and a metacharacter path is refused before anything is written |
+| D2 | the installer had no path guard: any target already holding a `boru/` tree was destroyed with no confirmation | unguarded destructive | refuses an unrecognised target (no marker), stages and swaps, ships no stale bytecode |
+| D3 | the uninstaller deleted whatever the operator named while claiming it removed only Boru paths | **unverified destruction** | removal requires the installer's own markers |
+| D4 | the guard was a string blacklist, defeated by `..` traversal | bypass | every path normalized before the check; the root list widened |
+| D5 | `BIN_DIR` unguarded — any file named `boru` was removed | unguarded destructive | the launcher is removed only when it is the one this installer wrote |
+| D6 | the pilot's "sanitized evidence block" was an unsanitized dump | **private-payload disclosure** | projected to an allow-list of identifiers and decisions |
+| D7 | M03 passed on any truthy state string | partial evidence | all three of the row's own `expected` conditions required |
+| D8 | M05 read only the suite; M01 read only the install half | partial evidence | all mandatory checks, and both round-trip halves |
+| D9 | M09 restated the child's own `ok` boolean | partial evidence | the five documented conditions re-derived |
+| D10 | `evidence.py --quick` hard-coded a PASS exit status and reported `("PASS", -1)` | fabricated pass | a skipped check reports SKIPPED, and the matrix refuses the row |
+| D11 | `check_project.py` raised `AttributeError`/`RecursionError` on a malformed tracked config | untyped crash | both reported as problems |
+| D12 | no `TimeoutExpired` handler and no timeout on the `git` call | unbounded child | both bounded, typed failure |
+| D13 | a constructor failure left a listening socket behind | resource leak | the socket is released on every path |
+| D14 | the matrix exited 0 unconditionally | exit code carries no information | a report that proved nothing exits non-zero |
+
+**Recorded, not fixed:** the pilot's "disposable repository" property is a
+convention held by the caller, not a property the script checks — it is enforced
+by the owner's own token, since nothing runs without one.
+
+**One honest process note.** The subagent's own disclosure: while probing hostile
+argv it ran `install_boru.sh --target .` against the real repo, triggered D2, and
+deleted the tracked `boru/` tree — restoring it immediately with
+`git checkout -- boru` and verifying a clean tree. That is exactly the defect
+D2 describes, reproduced on the real target, and the disclosure is the reason
+the fix could be validated at the severity it was reported. Recorded here
+because it is evidence, not an aside.
+
+**A near-miss of my own, recorded as well:** the first hardening refused
+`$HOME/*`, which would have refused the installer's *own default target*
+(`$HOME/.local/share/tihulu-boru`) — the test suite caught it immediately. The
+rule is now the exact roots are refused and everything else is protected by the
+ownership check, not by a path pattern.
+
+**F20 caught it again.** Run `46201753302` failed on the pin; re-pinned to
+`119f6fb…` with the 939-test count; run `46201914530` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **939 tests OK** (934 + 5);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
