@@ -96,6 +96,32 @@ class AcceptanceMatrixContractTests(unittest.TestCase):
                 self.assertEqual("HOLD", by_id[row_id], row_id)
                 self.assertTrue(self._report(evidence=evidence) and row_id in by_id)
 
+    def test_an_offline_pass_is_never_an_image_acceptance(self):
+        # The doc's own standard: an incomplete milestone is HOLD, never 99%
+        # complete. A row proved in this workspace is not a clean-image
+        # acceptance, and the report must say so rather than conflate them.
+        payload = self._report()
+        self.assertEqual(0, payload["summary"]["image_pass"])
+        for row in payload["rows"]:
+            self.assertEqual("HOLD", row["image_acceptance"], row["id"])
+        # The pass count stays truthful to what was proved offline.
+        self.assertGreaterEqual(payload["summary"]["offline_pass"], 5)
+        self.assertEqual(payload["summary"]["offline_pass"], payload["summary"]["pass"])
+
+    def test_the_human_form_warns_that_offline_pass_is_not_an_image_run(self):
+        text = acceptance_matrix.render(self._report())
+        self.assertIn("offline PASS is not an image acceptance", text)
+        self.assertIn("image acceptances recorded: 0", text)
+
+    def test_a_quick_run_reports_zero_image_acceptances_too(self):
+        # In quick mode M03 and M09 still prove offline, but nothing is ever an
+        # image acceptance.
+        payload = self._report(evidence=QUICK_EVIDENCE)
+        self.assertEqual(0, payload["summary"]["image_pass"])
+        self.assertEqual(2, payload["summary"]["offline_pass"])
+        for row in payload["rows"]:
+            self.assertEqual("HOLD", row["image_acceptance"], row["id"])
+
     def test_the_report_argues_nothing_about_live_acceptance(self):
         payload = self._report()
         self.assertEqual("HOLD", payload["live_acceptance"])

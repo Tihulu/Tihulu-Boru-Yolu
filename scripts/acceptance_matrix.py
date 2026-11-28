@@ -245,6 +245,10 @@ def report(quick: bool = False, run_install: bool = False) -> Dict[str, Any]:
             # An unverified row is never silently passed, and always says why.
             out["status"] = "HOLD"
             out["detail"] = row.get("note", "needs an owner run on a real image")
+        # A row this repository proves offline is **not** an image acceptance:
+        # M01-M05 are defined against a clean image and no clean-image run is
+        # recorded by this script. Both facts are reported, never conflated.
+        out["image_acceptance"] = "HOLD"
         rows.append(out)
     auto = sum(1 for r in rows if r["status"] == "PASS")
     hold = len(rows) - auto
@@ -254,10 +258,14 @@ def report(quick: bool = False, run_install: bool = False) -> Dict[str, Any]:
                   "machine": platform.machine(), "python": platform.python_version()},
         "commit": _head(),
         "rows": rows,
-        "summary": {"total": len(rows), "pass": auto,
-                    "hold": hold,
-                    "note": "PASS means this repository proved the row offline; "
-                            "HOLD means an owner must run it on a real image and "
+        "summary": {"total": len(rows), "pass": auto, "offline_pass": auto,
+                    "image_pass": 0, "hold": hold,
+                    "offline_note":
+                        "offline_pass means this repository proved the row in this "
+                        "workspace, not that the row has been accepted on a clean "
+                        "image; image_pass counts image acceptances recorded by an "
+                        "owner in harness/build-log.md and is always 0 here.",
+                    "note": "HOLD means an owner must run it on a real image and "
                             "record it in harness/build-log.md. No HOLD row is "
                             "ever counted as passed."},
         "live_acceptance": "HOLD",
@@ -287,8 +295,11 @@ def render(payload: Dict[str, Any]) -> str:
             lines.append("      note:     {}".format(row.get("note", "needs an owner run")))
         lines.append("")
     s = payload["summary"]
-    lines.append("summary: {} PASS (offline-verifiable), {} HOLD (owner run required)".format(
-        s["pass"], s["hold"]))
+    lines.append("summary: {} PASS offline (this workspace only), {} HOLD (owner run "
+                 "required); image acceptances recorded: {}".format(
+                     s["offline_pass"], s["hold"], s["image_pass"]))
+    lines.append("note: offline PASS is not an image acceptance - M01-M05 are defined "
+                 "against a clean image and must still be run there.")
     return "\n".join(lines)
 
 
