@@ -2773,3 +2773,64 @@ first round already recorded `889 tests OK` on head `9a45409`. Round 1 line:
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Nine consent/privacy findings closed, CI green (head `4ad3838`, run `46186648899`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`dc4b720..6a40c7d..4ad3838`. Remote head re-verified with `git ls-remote` →
+`4ad383815abebaaee7a675320d96fb8f26c00809`, identical to local.
+
+**The audit.** A second subagent audited `boru/privacy.py`, `boru/consent.py`,
+`boru/broker.py`, `boru/broker_service.py`, `boru/executor.py`,
+`boru/pipeline.py` and `boru/audit.py` adversarially with 10 probe scripts.
+**9 defects confirmed with reproducers**, 11 properties verified clean.
+
+**All nine closed** (11 regression tests, 904 total):
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D1 | `{"status": {"api_key": "sk-live"}}` released verbatim — the gate checked only the requested field names, never the payload | **privacy boundary breach** | recursive, normalising private-key check on payload *and* fields |
+| D2 | private *content* in an allowlisted L1 field never inspected | design limit | recorded, not "fixed" — see below |
+| D3 | the L2/raw denials were the only ones with no ledger row | missing evidence | every denial audited |
+| D4 | `classify()` released an L2 excerpt on a `grant_id`/`nonce` that were merely strings | documented path bypass | owner-grant precondition applied in `classify` via a read-only liveness probe |
+| D5 | the caller supplied the authorization clock, so `disclose(now=-3600)` returned a **real release** | expired-grant resurrection | shared `trusted_now()` bounds any caller timestamp to a 300s skew; `clock_untrusted` |
+| D6 | a receipt carried no revocation state, so revoking the grant did not stop a receipt in hand | revocation gap | read-only liveness re-check between authorize and acquire |
+| D7 | a non-thread-safe `ConsentStore` (the default) behind `BrokerService` crashed the handler with no reply; `Broker(worker=None)` reached `None.scopes` | fail-open crash | refused at construction / typed denial |
+| D8 | an oversized `task_id`/`operation` raised out of the public `disclose()` contract | untyped failure | bounded and denied with a sanitized row |
+| D9 | the audit ledger accepted a backdated timestamp | evidence integrity | `at` bounded to the same skew tolerance |
+
+**Recorded, not fixed — stated plainly:**
+
+* **D2.** `disclosure_policy` field names are the only sensitivity signal the gate
+  has. `LEVEL_FIELDS["L1"]` is entirely unused in-repo, so the exposure is to an
+  adapter that does not yet exist. The real fix is an allowlist of releasable
+  content, which invents a vocabulary for optional adapters — an owner-facing
+  decision, not an agent one. Recording it as "closed" would be false.
+* **D9 (on-disk half).** No HMAC was added over the store. `grant()` rows,
+  `used_nonces` and rejection rows are plain SQLite in an 0600 file in a
+  permission-checked directory, so tampering needs owner-level local write
+  access. An integrity key is a design decision with key-management
+  consequences; half-building it would be worse than naming the gap.
+
+**A subtlety worth recording:** `classify()`'s grant probe had to be
+**read-only** (`is_live`, not the spending `check`). The first implementation
+consumed the nonce in `classify` and then `release` denied a legitimate L2
+release against itself — the existing
+`tests/test_privacy.py::test_l2_needs_a_matching_grant` caught it immediately.
+A new `ConsentStore.is_live` (and its in-memory twin in `boru/privacy.py`) now
+answers "is there a live grant?" without spending anything.
+
+**F20 caught it again.** Run `46186485185` failed because
+`docs/REVIEW_PACKAGE.md` pinned `2ff5fb9` while eight files had moved on. The
+package was re-pinned to `6a40c7d…` with the 904-test count; run
+`46186648899` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **904 tests OK** (893 + 11);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Background verification loop still running, one evidence line per 30 minutes in
+`/tmp/opencode/boru-autoloop.log`.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
