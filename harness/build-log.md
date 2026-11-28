@@ -2720,3 +2720,56 @@ and run `46180380856` concluded **success**.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Sandbox grant validity window closed, CI green (head `7d43746`, run `46181852509`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`9a45409..2ff5fb9..7d43746`. Remote head re-verified with `git ls-remote` →
+`7d437461b136e843b906a294b25c84b8c858826d`, identical to local.
+
+**Defect found and fixed (1 this round).** A 39-probe adversarial run of
+`boru/sandbox.py` (the whole module: grant validation, broker authorization,
+ledger, time bounds, replay, revocation, scope) found one real hole:
+
+* **`boru/sandbox.py:129`** — `authorize()` checked only the *upper* edge of the
+  window (`stamp >= expires_at`). A grant whose `issued_at` lies in the future
+  was authorised the moment it was presented: the broker returned
+  `(True, "")` for a use **an hour before the grant existed**. The module
+  exists to hold "explicitly scoped, time-limited and revocable"; a grant with
+  no enforced start is capped, not time-limited.
+  **Fix:** deny `stamp < grant.issued_at` with `grant_not_yet_valid`, recorded
+  in the rejection ledger like every other denial. Pinned by three tests
+  (early use denied, in-window use allowed, expiry still bounded).
+
+**Verified clean in the same run (39 probes):** host-shell operations are
+absent from `SANDBOX_OPERATIONS` (only 4 sandbox ops exist); traversal and
+`..`-bearing aliases refused; unlisted operation / alias / field-disclosure
+denied with a distinct reason; replayed nonce denied; call ceiling enforced;
+`revoke()` denies immediately; an unavailable sandbox denies (fail closed);
+empty and mismatched `worker_scopes` deny; unknown `policy_revision` refused;
+and 12 hostile grant shapes refused (bool `max_calls`, NaN/inf timestamps,
+oversized ids, empty nonce, non-string ids, list-not-tuple sequences,
+over-limit alias/operation counts, non-bool `revoked`, negative and
+over-limit `max_calls`).
+
+**F20 worked as designed again.** Run `46181684558` failed because
+`docs/REVIEW_PACKAGE.md` pinned `60e2c45` while `boru/sandbox.py` and
+`tests/test_sandbox.py` had moved on. That is the pin contract catching
+production drift, not a false failure. The package was re-pinned to
+`2ff5fb9…` with the 892-test count; run `46181852509` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **892 tests OK** (889 + 3);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+
+**Background automation now running.** `/tmp/opencode_autoloop.sh` (started
+19:19Z, pid 2181516) re-runs the full suite, `check_project.py` and the
+acceptance matrix every 30 minutes and appends one evidence line per round to
+`/tmp/opencode/boru-autoloop.log`. It never pushes, merges or releases; the
+first round already recorded `889 tests OK` on head `9a45409`. Round 1 line:
+`tests=[Ran 889 tests in 285.498s OK] check=[PASS] matrix=[2 PASS offline,
+10 HOLD, image acceptances: 0]`.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
