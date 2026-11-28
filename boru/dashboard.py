@@ -14,11 +14,17 @@ import html
 import json
 import threading
 from http import HTTPStatus
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import BoruError, ConfigurationError, StoreError
 from .i18n import translate, summary_labels
+
+#: A single connection may not sit idle longer than this: four silent peers
+#: would otherwise hold every slot on a four-slot surface forever (review
+#: finding D7).
+DASHBOARD_IDLE_TIMEOUT_SECONDS = 10.0
 
 #: A local owner surface is still a surface: the request body, the task path
 #: segment and the concurrent connections are bounded.
@@ -117,6 +123,55 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):  # keep the console clean
         return
+
+    def handle_error(self, request, client_address):  # noqa: D102
+        # D8: socketserver's default prints a full traceback naming the
+        # absolute source path for every client that disconnects early.  A local
+        # client could flood the owner's console with path and internal-state
+        # disclosure; the refusal is already recorded as a response.
+        return
+
+    # -- owner-origin binding (D6) ----------------------------------------
+    def _owner_origin(self) -> bool:
+        """True when this request comes from the owner's own dashboard origin.
+
+        The Host header is checked against the address and port the socket is
+        actually bound to, so a client cannot rename itself into an owner, and
+        any Origin that is present must match it exactly.  A *browser* always
+        sends Origin on a cross-site POST, which is the case this refuses.
+        """
+        host_header = self.headers.get("Host")
+        origin_header = self.headers.get("Origin")
+        # What this process really is: the server_address is the bound socket's
+        # own host and port, which a client cannot rewrite.
+        server_host, server_port = self.server.server_address[0], self.server.server_address[1]
+        expected_hosts = ("{}:{}".format(server_host, server_port),
+                          "[{}]:{}".format(server_host, server_port))
+        if not host_header:
+            # A non-browser client may omit Host; the decision then rests on the
+            # socket peer being loopback, which is all the surface has.
+            return True
+        if host_header not in expected_hosts:
+            return False
+        if origin_header and origin_header not in ("http://" + host_header,
+                                                   "https://" + host_header):
+            return False
+        return True
+
+    # -- bounded connection timeouts (D7) --------------------------------
+    def setup(self) -> None:
+        # D7: with no socket timeout a client that connects and sends nothing
+        # holds one of the four slots forever, because the refusal path itself
+        # blocks in readline().  A per-connection idle timeout bounds it, and
+        # the drain loop stops waiting on a silent peer.
+        self.timeout = DASHBOARD_IDLE_TIMEOUT_SECONDS
+        super().setup()
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
 
     def _headers(self, content_type: str, length: int) -> None:
         self.send_response(HTTPStatus.OK)
@@ -232,6 +287,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.path == "/review":
+            # D6: "loopback" is not "authenticated owner".  Every local process
+            # can reach this socket, and a request forged with a foreign Host or
+            # Origin was accepted as an owner's review decision.  The decision
+            # is now bound to a same-origin request: the Host must name the
+            # server's own loopback address and port (checked against what the
+            # socket actually reports, not what the client claimed), and any
+            # Origin that is present must agree with it.  A cross-site form
+            # post, which is the realistic browser-borne case, is refused.
+            if not self._owner_origin():
+                self._json(HTTPStatus.FORBIDDEN, {"error": "origin_not_permitted"})
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):

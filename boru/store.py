@@ -52,6 +52,37 @@ CREATE TABLE IF NOT EXISTS attempts (
 """
 
 
+
+def open_durable(path: str, *, label: str = "state") -> sqlite3.Connection:
+    """Open a durable SQLite store, or fail with a typed error.
+
+    ``os.open`` and ``sqlite3.connect`` both raise a bare ``OSError``/
+    ``sqlite3.DatabaseError`` when the state directory is not writable or the
+    file is not a database, and the CLI's own contract is a typed error with a
+    non-zero exit — never a traceback that prints the absolute path to the
+    owner's console (review findings D1 and D2).  Both are translated here.
+    """
+    try:
+        connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        # ``connect`` succeeds on a file that is not a database; the first real
+        # statement is where the driver refuses it, so the schema probe runs
+        # inside the same guard (review finding D1).
+        connection.execute("PRAGMA user_version").fetchone()
+    except sqlite3.Error as exc:
+        raise ConfigurationError(label + " file cannot be opened: " + _reason(exc)) from exc
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _reason(exc: Exception) -> str:
+    """A short, path-free reason from a driver exception."""
+    text = str(exc)
+    for fragment in ("Errno 13", "Errno 2", "not a database", "unable to open"):
+        if fragment in text:
+            return fragment
+    return "unavailable"
+
+
 def _bounded(text: Any, limit: int, label: str) -> str:
     if not isinstance(text, str):
         raise ConfigurationError(label + " must be a string")
@@ -72,20 +103,33 @@ def _canonical(envelope: Any) -> str:
 class TaskStore:
     """Bounded, idempotent task state store."""
 
+
+    @staticmethod
+    def _create(path: str) -> None:
+        """Create the state file, or fail with a typed error.
+
+        An unwritable directory used to raise a bare ``PermissionError`` out of
+        ``os.open``, which the CLI surfaces as a traceback printing the absolute
+        path (review finding D1).
+        """
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise ConfigurationError(
+                "state file cannot be created: " + _reason(exc)) from exc
+        os.close(descriptor)
+
     def __init__(self, path: Optional[str] = None, *, max_records: int = 4096) -> None:
         if isinstance(max_records, bool) or not isinstance(max_records, int) or not 1 <= max_records <= 100000:
             raise ConfigurationError("max_records must be a positive bounded integer")
         self.max_records = max_records
         self._path, self._owns_dir = self._resolve(path)
         if self._path and not os.path.exists(self._path):
-            descriptor = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            os.close(descriptor)
+            self._create(self._path)
         # A single-writer lock already exists on disk; this in-process lock only
         # serialises the SQLite handle across the (loopback) dashboard threads.
         self._guard = threading.RLock()
-        self._db = sqlite3.connect(self._path or ":memory:", isolation_level=None,
-                                   check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = open_durable(self._path or ":memory:")
         self._lock_fd = None
         self._closed = False
         if self._path:

@@ -153,6 +153,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _reason(exc: BaseException) -> str:
+    """A short, path-free reason for a driver-level failure.
+
+    The CLI's contract is a typed error and a non-zero exit; a traceback that
+    prints the absolute state path to the owner's console is not a report.
+    """
+    text = str(exc)
+    for fragment in ("Errno 13", "Errno 2", "not a database", "unable to open",
+                     " Permission denied"):
+        if fragment in text:
+            return fragment.strip()
+    return type(exc).__name__
+
+
 def _run_demo(args) -> int:
     config = _load_config(args.config)
     envelope = TaskEnvelope(task_id="demo-1", goal="Synthetic offline acknowledgement for the P1 demo.")
@@ -436,8 +450,14 @@ def _harness(args) -> int:
         try:
             with _open_core(_load_config(args.config), args.state_dir) as core:
                 accepted, rejected = harness_review.run_interactive(core)
-        except Exception:
-            accepted, rejected = 0, 0
+        except (BoruError, OSError) as exc:
+            # D11: the canned ``except Exception`` turned an unusable state
+            # directory into "0 accepted, 0 rejected" with exit 0, so a
+            # corrupted store read as "nothing to review" and the owner never
+            # knew the review surface had failed.
+            _emit({"error": exc.kind if isinstance(exc, BoruError) else "store_error",
+                   "detail": _reason(exc)}, args.show_text)
+            return EXIT_ERROR
         _emit({"accepted": accepted, "rejected": rejected}, args.show_text)
         return EXIT_OK
 
@@ -446,8 +466,10 @@ def _harness(args) -> int:
         try:
             with _open_core(_load_config(args.config), args.state_dir) as core:
                 report = harness_verify.verify_core(core)
-        except Exception:
-            report = harness_verify.VerificationReport(checked=0, findings=(), ok=False)
+        except (BoruError, OSError) as exc:
+            _emit({"error": exc.kind if isinstance(exc, BoruError) else "store_error",
+                   "detail": _reason(exc), "ok": False}, args.show_text)
+            return EXIT_ERROR
         payload = report.as_dict()
         if args.json:
             print(json.dumps(payload, ensure_ascii=True))

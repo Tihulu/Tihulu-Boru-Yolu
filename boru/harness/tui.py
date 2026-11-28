@@ -223,24 +223,26 @@ def render(view: HarnessSnapshot) -> str:
     lines.append("Boru Harness - read-only observability")
     lines.append("axes:")
     for label, value in view.axes:
-        lines.append("  {:<14} {}".format(label, value))
+        lines.append("  {:<14} {}".format(_truncate(label, 24), _truncate(value, 179)))
     if view.workers:
         lines.append("workers:")
         for worker_id, state in view.workers:
-            lines.append("  {:<24} {}".format(worker_id, state))
+            lines.append("  {:<24} {}".format(_truncate(worker_id, 64), _truncate(state, 40)))
     if view.budget:
         lines.append("budget:")
         for name, value in view.budget:
-            lines.append("  {:<20} {}".format(name, value))
+            lines.append("  {:<20} {}".format(_truncate(name, 40), _truncate(value, 40)))
     if view.queue:
         lines.append("queue:")
         for name, value in view.queue:
-            lines.append("  {:<20} {}".format(name, value))
+            lines.append("  {:<20} {}".format(_truncate(name, 40), _truncate(value, 40)))
     if view.ledger_tail:
         lines.append("recent denials:")
         for reason, stamp in view.ledger_tail:
-            lines.append("  {:<24} {}".format(reason, stamp))
-    lines.append("notes: " + "; ".join(view.notes))
+            # Every rendered value goes through the render-safe truncation, not
+            # only the snapshot's own fields (D9).
+            lines.append("  {:<24} {}".format(_truncate(reason, 64), _truncate(stamp, 40)))
+    lines.append("notes: " + "; ".join(_truncate(note, 128) for note in view.notes))
     return "\n".join(lines)
 
 
@@ -345,6 +347,22 @@ def _iter(obj: Any, key: str) -> Sequence[Any]:
     return ()
 
 
+#: Characters that carry no rendering meaning and can redirect or relabel the
+#: owner's terminal, or make two rendered values look identical (D9).
+_UNSAFE_RENDER = frozenset(
+    chr(code) for code in (0x00, 0x07, 0x08, 0x09, 0x0A, 0x0D, 0x1B, 0x7F, 0x200B, 0x200C,
+                           0x200D, 0x2060, 0xFEFF, 0x202E, 0x202D)
+)
+
+
 def _truncate(value: Any, limit: int) -> str:
-    text = str(value)
+    """Bounded *and* render-safe text for the owner's console.
+
+    A ledger reason used to be written verbatim, so a reason carrying terminal
+    escape bytes relabelled the terminal title or cleared the screen, and a
+    zero-width space made two reasons look identical (review finding D9).  The
+    module's own contract is that internal content is redacted before it reaches
+    this layer.
+    """
+    text = "".join((ch if ch not in _UNSAFE_RENDER else "?") for ch in str(value))
     return text if len(text) <= limit else text[: limit - 1] + "..."

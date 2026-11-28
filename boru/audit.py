@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .authorization import ClockSkewError, trusted_now
 from .errors import ConfigurationError, PolicyViolation
+from .store import _reason, open_durable
 
 SCHEMA_VERSION = 1
 DEFAULT_CAP = 4096
@@ -114,12 +115,17 @@ class RejectionLedger:
         self.cap = cap
         self._resolved = self._resolve(path)
         if self._resolved and not os.path.exists(self._resolved):
-            descriptor = os.open(self._resolved, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            # The same typed translation the state store uses: an unwritable
+            # audit directory or a corrupt audit file used to raise a bare
+            # PermissionError / sqlite3.DatabaseError out of the CLI (D2).
+            try:
+                descriptor = os.open(self._resolved, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            except OSError as exc:
+                raise ConfigurationError(
+                    "audit file cannot be created: " + _reason(exc)) from exc
             os.close(descriptor)
         self._guard = threading.RLock()
-        self._db = sqlite3.connect(self._resolved or ":memory:", isolation_level=None,
-                                   check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = open_durable(self._resolved or ":memory:", label="audit")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, SCHEMA_VERSION):
             raise ConfigurationError("unsupported audit schema version")

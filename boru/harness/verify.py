@@ -112,8 +112,29 @@ def _entries(value: Any, limit: int) -> List[Any]:
     return []
 
 
+#: A character the write-time sanitizer can never emit: ``audit.sanitize_identifier``
+#: allows ``[A-Za-z0-9-._]`` only, so anything else in a stored subject proves the
+#: row was written by something other than the sanitizer (review finding D10).
+_SANITIZED_ALLOWED = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"
+)
+
+
 def _has_attempt(task: Any) -> bool:
-    return len(_entries(_field(task, "attempts"), MAX_ATTEMPTS)) > 0
+    """True when a DONE task has *actual* attempt evidence.
+
+    An empty attempt row used to count as evidence, so a success whose only
+    backing was ``[{}]`` passed the claim audit (review finding D10).
+    """
+    for entry in _entries(_field(task, "attempts"), MAX_ATTEMPTS):
+        if isinstance(entry, dict) and entry:
+            # Any populated attempt row is evidence; an *empty* one is not.
+            # ``len(entries) > 0`` used to accept ``[{}]``, so a success whose
+            # only backing was an empty row passed the claim audit (D10).
+            return True
+        if isinstance(entry, str) and entry.strip():
+            return True
+    return False
 
 
 def _has_reason(task: Any) -> bool:
@@ -125,14 +146,19 @@ def _has_reason(task: Any) -> bool:
 
 
 def _ledger_row_is_unsafe(row: Any) -> bool:
-    """A ledger row is safe only when it carries a bounded, sanitized subject."""
+    """A ledger row is safe only when it carries a bounded, sanitized subject.
+
+    The check is now the write-time sanitizer's own alphabet: a subject carrying
+    a space, a tab, ``?``, ``#``, ``&``, ``=``, a control character or a non-ASCII
+    character could not have been produced by ``audit.sanitize_identifier``, so
+    it proves the row was tampered with rather than merely looking odd (D10).
+    """
     subject = _field(row, "subject")
     if not isinstance(subject, str) or not subject.strip():
         return True
-    for character in ("/", "\\", ":", "@", "%"):
-        if character in subject:
-            return True
-    return len(subject) > 128
+    if len(subject) > 128:
+        return True
+    return any(character not in _SANITIZED_ALLOWED for character in subject)
 
 
 def verify_core(core: Any) -> VerificationReport:

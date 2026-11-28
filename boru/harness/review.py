@@ -66,7 +66,23 @@ def run_interactive(core: Any, *, input_fn=None, output_fn=None) -> Tuple[int, i
     ``input_fn``/``output_fn`` are injectable for tests. A missing TTY, EOF or a
     read error ends the session having decided nothing further.
     """
-    read_line = input_fn if input_fn is not None else sys.stdin.readline
+    # D4: the default used to be ``sys.stdin.readline`` called with a *prompt*
+    # argument, which raises ``TypeError: 'str' object cannot be interpreted as
+    # an integer`` — swallowed by the ``except Exception`` below, so the console
+    # listed the first task, broke and reported success without ever deciding
+    # anything.  ``TextIOWrapper.readline`` takes a size, so the prompt is
+    # written separately and the line is read without one.
+    if input_fn is not None:
+        # The injected seam takes the prompt, as every caller already does.
+        def read_one(prompt: str = _PROMPT) -> Optional[str]:
+            return input_fn(prompt)
+    else:
+        def read_one(prompt: str = _PROMPT) -> Optional[str]:
+            # The real stdin seam prints the prompt itself: ``readline()`` takes
+            # a *size*, not a prompt, and calling it with one used to raise.
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+            return sys.stdin.readline()
     write = output_fn if output_fn is not None else (lambda text: sys.stdout.write(text + "\n"))
     rows = reviewable_rows(core)
     if not rows:
@@ -80,7 +96,7 @@ def run_interactive(core: Any, *, input_fn=None, output_fn=None) -> Tuple[int, i
             continue
         write("task {} awaits review".format(task_id))
         try:
-            answer = read_line(_PROMPT)
+            answer = read_one(_PROMPT)
         except Exception:
             break
         if not isinstance(answer, str):
