@@ -2910,3 +2910,66 @@ Background loop still running (`/tmp/opencode/boru-autoloop.log`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Provider/adapter audit findings closed, CI green (head `24146e3`, run `46192372460`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`e7e245c..d8d5364..24146e3`. Remote head re-verified with `git ls-remote` →
+`24146e38079ab2e4a766fdfc0c65fd742f118ddf`, identical to local.
+
+**The audit.** A fourth subagent audited `boru/providers/`, `boru/adapters/`,
+`boru/connectors/`, `boru/auth/` and `boru/connect.py` with **22 probe scripts**,
+using real loopback HTTP servers and the real `urllib`/`http.client` transports
+against the real `BoruCore` dispatch path. **11 defects confirmed**, 12 property
+groups verified clean.
+
+**The headline finding was HIGH and is fixed first.**
+
+* **D1 — the connector identity path used the default `urlopen` opener, which
+  follows a 302 and re-sends the owner's `Authorization` header to the redirect
+  target.** The probe captured `Bearer tok-LEAK-ACROSS-HOSTS` arriving at a
+  second, attacker-controlled host. The repository-operation path *in the same
+  file* already installs `_NoRedirect` and the repository has a test asserting
+  exactly this invariant (`tests/test_connector_scope.py::test_redirect_is_
+  refused_and_never_followed`), so this was a defect against the project's own
+  tested rule, not a documented decision. The identity path now uses the same
+  opener, refuses redirect statuses and bounds its body.
+  Reachability caveat: no in-repo module calls the connectors today (only tests
+  do), so the exposure is "the moment an owner configures a real GitHub/GitLab
+  connection", not "an existing in-repo call site". Recorded honestly.
+
+**Fixed in severity order (10 more):**
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D2 | the real GitLab transport asked for `/user` instead of `/api/v4/user`, so a live GitLab identity check could never authorize | non-functional connector | correct endpoint; the injected branch and every test already used it, which is why CI never saw it |
+| D3 | an authorization code was re-exchangeable and one loopback state served two captures | replay | listener stops after one response; one state, one code, one exchange |
+| D4 | `boru connect` crashed with a bare `ValueError` on an out-of-range redirect port | untyped crash, owner-reachable | exit-2 `configuration_error` like any well-formed bad port |
+| D5 | `PollingSync.normalize` raised an untyped `ValueError` because `dict(payload)` ran before `validate()` | untyped crash | typed `ConnectorDenied` |
+| D6 | `OpenCodeAdapter` validated neither `token_env` nor `session_id`, so `../../admin` selected the server-side path verbatim | unvalidated path | both bounded and typed |
+| D7 | vault handles accepted zero-width/control characters (`abc` and `abc<zwsp>` were two live entries); out-of-domain `security_level` silently coerced to `UNKNOWN` while reporting `authenticated` | identifier laundering + fail-open | both directions agree with `_load` |
+| D9 | a `Grant` ceiling counted only *successful* calls — with `max_calls=2`, nine failing calls were all transmitted and each freed its slot | ceiling bounds nothing | a failing call consumes its slot |
+| D10 | the request snapshot checked for a sentinel only at the top level | defence-in-depth gap | recursive refusal |
+| D11 | zero-width/format characters accepted in connector slots and event ids | identifier laundering | refused, matching the rest of the codebase |
+
+**Also fixed, from the audit's two honest caveats on the shipped path:**
+* **12(a)** `BoruCore.dispatch` translated only `ProviderFailure`, so any other
+  exception from an owner-supplied provider escaped untranslated and left the
+  task in `RUNNING` until `recover()`. Now recorded and failed closed.
+* **12(b) recorded, not fixed:** the request timeout is passed to the provider
+  but never enforced by the core, so a provider that ignores the deadline blocks
+  the dispatch thread. Enforcing it means a deadline the *core* owns, which is a
+  design change beyond an audit fix, so it is named rather than half-built.
+
+**F20 caught it again.** Run `46192073096` failed because the package pinned
+`1712b42` while ten files had moved on. Re-pinned to `d8d5364…` with the
+920-test count; run `46192372460` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **920 tests OK** (915 + 5);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
