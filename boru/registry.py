@@ -16,6 +16,8 @@ from .errors import PolicyViolation
 UNKNOWN = "UNKNOWN"
 MODEL_SOURCES: Tuple[str, ...] = ("discovered", "configured", "verified")
 HEALTH_STATES: Tuple[str, ...] = ("unknown", "healthy", "degraded", "down")
+#: How well-evidenced each source is: an overwrite may not move backwards.
+_SOURCE_RANK = {"discovered": 1, "configured": 2, "verified": 3}
 
 
 @dataclass(frozen=True)
@@ -50,10 +52,20 @@ class ModelRecord:
 
             raise ContractError("; ".join(errors))
 
+    #: The same identifier bound the rest of Boru Core uses.
+    MAX_ID_CHARS = 128
+
     def validate(self) -> list:
         errors: list = []
-        if not self.provider.strip() or not self.model_id.strip():
-            errors.append("provider and model_id are required")
+        for name, value in (("provider", self.provider), ("model_id", self.model_id)):
+            # D12: a bytes id has .strip() and used to pass; a 100 000-character
+            # id was stored whole; a mixed str/bytes registry crashed every
+            # later sort with an untyped TypeError.
+            if not isinstance(value, str) or not value.strip():
+                errors.append(name + " must be a bounded non-empty string")
+            elif len(value) > self.MAX_ID_CHARS:
+                errors.append(name + " exceeds the bounded limit of "
+                              + str(self.MAX_ID_CHARS) + " characters")
         if self.source not in MODEL_SOURCES:
             errors.append("unknown model source")
         if self.health not in HEALTH_STATES:
@@ -83,12 +95,31 @@ def _score(record: ModelRecord, required_tags: Sequence[str]) -> int:
 
 
 class ModelRegistry:
-    """In-memory registry of authorized providers and models."""
+    """In-memory registry of authorized providers and models.
 
-    def __init__(self, records: Iterable[ModelRecord] = ()) -> None:
+    ``local_providers`` is the authoritative answer to "may this provider serve
+    a LOCAL_ONLY dispatch?".  It is a *trusted set of provider names*, not a
+    per-record opinion: ``ModelRecord.local`` used to be the only gate on
+    remote inference, and any caller of ``register`` could set it.  The flag is
+    still honoured when it agrees with the trusted set, and a record that claims
+    locality for a provider outside it is refused outright (review finding D1).
+    """
+
+    def __init__(self, records: Iterable[ModelRecord] = (),
+                 local_providers: Optional[Iterable[str]] = None) -> None:
         self._records: Dict[Tuple[str, str], ModelRecord] = {}
+        if local_providers is None:
+            from .policy import LOCAL_PROVIDERS
+
+            self._local_providers = frozenset(LOCAL_PROVIDERS)
+        else:
+            self._local_providers = frozenset(local_providers)
         for record in records:
             self.register(record)
+
+    def is_local_provider(self, provider: str) -> bool:
+        """True only for a provider Boru has verified as local."""
+        return isinstance(provider, str) and provider in self._local_providers
 
     def register(self, record: ModelRecord) -> ModelRecord:
         errors = record.validate()
@@ -96,8 +127,27 @@ class ModelRegistry:
             from .errors import ContractError
 
             raise ContractError("; ".join(errors))
+        # D9: an overwrite may not silently destroy provenance, locality or
+        # test state.  A verified/tested record is not demoted by a configured
+        # one on the same id, and a local record is never made non-local.
+        existing = self._records.get((record.provider, record.model_id))
+        if existing is not None:
+            self._refuse_demotion(existing, record)
+        # D1: locality is a fact about the provider, never a caller's opinion.
+        if record.local and not self.is_local_provider(record.provider):
+            raise PolicyViolation(
+                "locality cannot be declared for an unverified provider: "
+                + record.provider)
         self._records[(record.provider, record.model_id)] = record
         return record
+
+    def _refuse_demotion(self, existing: ModelRecord, incoming: ModelRecord) -> None:
+        if _SOURCE_RANK.get(incoming.source, 0) < _SOURCE_RANK.get(existing.source, 0):
+            raise PolicyViolation(
+                "a {} record cannot replace a {} record for {}/{}".format(
+                    incoming.source, existing.source, existing.provider, existing.model_id))
+        if existing.local and not incoming.local:
+            raise PolicyViolation("a local record cannot be replaced by a non-local one")
 
     def upsert_from_discovery(self, provider: str, model_ids: Iterable[str]) -> List[ModelRecord]:
         """Record models actually observed on a live endpoint."""
@@ -106,6 +156,12 @@ class ModelRegistry:
             key = (provider, model_id)
             if key in self._records:
                 existing = self._records[key]
+                # D11: ``mark_health(..., "down")`` is this registry's only
+                # revocation, and it must not be reversed by a later discovery
+                # or a passing test.  A revoked model stays revoked.
+                if existing.health == "down":
+                    added.append(existing)
+                    continue
                 self._records[key] = ModelRecord(
                     provider=existing.provider,
                     model_id=existing.model_id,
@@ -120,9 +176,13 @@ class ModelRegistry:
                     credits=existing.credits,
                 )
             else:
+                # D10: the module's own rule is that locality is never inferred
+                # from a provider name, and its docstring says so.  A newly
+                # discovered model therefore starts as *not local*, and only the
+                # trusted provider set can ever make it local again.
                 self.register(
-                    ModelRecord(provider=provider, model_id=model_id, source="discovered", health="healthy",
-                                local=provider in ("jan", "mock"))
+                    ModelRecord(provider=provider, model_id=model_id, source="discovered",
+                                health="healthy", local=self.is_local_provider(provider))
                 )
             added.append(self._records[key])
         return added
@@ -168,6 +228,9 @@ class ModelRegistry:
             from .errors import ContractError
 
             raise ContractError("unknown model: {}/{}".format(provider, model_id))
+        if record.health == "down":
+            # D11: a passing test does not un-revoke a model the owner revoked.
+            raise PolicyViolation("a revoked model cannot be re-verified")
         self._records[(provider, model_id)] = ModelRecord(
             provider=record.provider,
             model_id=record.model_id,
@@ -186,7 +249,8 @@ class ModelRegistry:
     def candidates(self, tags: Sequence[str] = (), local_only: bool = False) -> List[ModelRecord]:
         records = [r for r in self._records.values() if r.health != "down"]
         if local_only:
-            records = [r for r in records if r.local]
+            # D1: the trusted provider set decides, never the per-record flag.
+            records = [r for r in records if self.is_local_provider(r.provider)]
         if tags:
             # Capability tags must ALL match; a partial match is not a match.
             required = set(tags)

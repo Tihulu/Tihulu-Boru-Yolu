@@ -23,10 +23,32 @@ class RegistryTests(unittest.TestCase):
         registry.register(record)
         self.assertEqual([], registry.candidates(local_only=True))
         self.assertEqual(["remote/m"], ["{}/{}".format(r.provider, r.model_id) for r in registry.candidates()])
-        # An explicit local declaration is metadata the owner supplies.
-        local_record = ModelRecord(provider="remote", model_id="m2", local=True)
-        registry.register(local_record)
-        self.assertIn(local_record, registry.candidates(local_only=True))
+        # Locality is a fact about the *provider*, not an opinion a caller can
+        # attach to any record: asserting local=True for a provider Boru has not
+        # verified as local is refused, because that flag was the only gate on
+        # remote inference and any caller of register() could set it (finding
+        # D1).  The trusted provider set decides, and the record's own flag is
+        # never consulted for the decision.
+        with self.assertRaises(PolicyViolation):
+            registry.register(ModelRecord(provider="remote", model_id="m2", local=True))
+        self.assertEqual([], registry.candidates(local_only=True))
+        # A trusted local provider does serve a LOCAL_ONLY dispatch.
+        trusted = ModelRegistry()
+        trusted.register(ModelRecord(provider="mock", model_id="m", local=True))
+        self.assertEqual(["mock/m"], ["{}/{}".format(r.provider, r.model_id)
+                                      for r in trusted.candidates(local_only=True)])
+        # The trusted set is authoritative and the per-record flag is not
+        # consulted for the decision: a trusted provider registered as
+        # non-local is still offered for a LOCAL_ONLY dispatch, and a non-trusted
+        # one is not, whatever its flag says.
+        trusted.register(ModelRecord(provider="mock", model_id="other", local=False))
+        narrowed = ModelRegistry(local_providers=())
+        narrowed.register(ModelRecord(provider="mock", model_id="m", local=False))
+        self.assertEqual(["mock/m", "mock/other"],
+                         ["{}/{}".format(r.provider, r.model_id)
+                          for r in trusted.candidates(local_only=True)])
+        self.assertEqual([], ["{}/{}".format(r.provider, r.model_id)
+                              for r in narrowed.candidates(local_only=True)])
 
     def test_local_only_selects_no_remote_models(self):
         registry = self.build()
@@ -59,6 +81,20 @@ class RegistryTests(unittest.TestCase):
         registry.mark_health("mock", "mock-text-v1", "down", "timeout")
         self.assertEqual("down", registry.get("mock", "mock-text-v1").health)
         self.assertNotIn("mock/mock-text-v1", ["{}/{}".format(r.provider, r.model_id) for r in registry.candidates()])
+        # A revoked model stays revoked: ``mark_health(..., "down")`` is this
+        # registry's only revocation mechanism, and neither a later discovery
+        # nor a passing test may reverse it (review finding D11).
+        with self.assertRaises(PolicyViolation):
+            registry.mark_tested("mock", "mock-text-v1", "2026-01-01T00:00:00Z")
+        # Discovery skips a revoked model rather than resurrecting it, and leaves
+        # the exclusion intact.
+        registry.upsert_from_discovery("mock", ["mock-text-v1"])
+        self.assertEqual("down", registry.get("mock", "mock-text-v1").health)
+        self.assertNotIn("mock/mock-text-v1", ["{}/{}".format(r.provider, r.model_id)
+                                                for r in registry.candidates()])
+
+    def test_a_test_on_a_live_model_still_verifies_it(self):
+        registry = self.build()
         registry.mark_tested("mock", "mock-text-v1", "2026-01-01T00:00:00Z")
         self.assertEqual("verified", registry.get("mock", "mock-text-v1").source)
 

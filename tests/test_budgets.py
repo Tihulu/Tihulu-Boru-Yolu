@@ -10,6 +10,7 @@ from boru.budgets import (
     estimate_message_tokens,
     estimate_tokens,
 )
+from boru.budgets import MAX_COOLDOWNS
 from boru.errors import PolicyViolation
 from boru.providers.base import ChatMessage
 
@@ -50,8 +51,13 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(ledger.record("t1", {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5})[0])
         self.assertEqual((False, "observed_total_over_ceiling"),
                          ledger.record("t1", {"total_tokens": 999}))
-        self.assertTrue(ledger.record("t1", None, cost_usd=0.5)[0])
-        self.assertEqual((False, "cost_over_ceiling"), ledger.record("t1", None, cost_usd=9.0))
+        # A task already over its total ceiling stays over it: further records
+        # about it are refused, so the cost path is exercised on its own task.
+        self.assertEqual((False, "observed_total_over_ceiling"),
+                         ledger.record("t1", None, cost_usd=0.5))
+        ledger.reserve("t2", estimated_input=1, requested_output=1)
+        self.assertTrue(ledger.record("t2", None, cost_usd=0.5)[0])
+        self.assertEqual((False, "cost_over_ceiling"), ledger.record("t2", None, cost_usd=9.0))
 
     def test_partial_usage_is_summed(self):
         ledger = BudgetLedger(ceiling=Budget(max_total_tokens=10))
@@ -142,6 +148,81 @@ class ReservationBoundTests(unittest.TestCase):
             ledger.record("t1", {"input_tokens": 1, "output_tokens": 1})
         with self.assertRaises(PolicyViolation):
             ledger.observed("t1")
+
+    def test_reported_usage_accumulates(self):
+        # Five reports of 99 tokens under a 100-token ceiling are five
+        # refusals, not one: each record used to overwrite the last, so a
+        # ceiling any caller could satisfy repeatedly bounded nothing (D2).
+        ledger = BudgetLedger(ceiling=Budget(max_total_tokens=100))
+        ledger.reserve("t", estimated_input=1, requested_output=1)
+        self.assertTrue(ledger.record("t", {"total_tokens": 60})[0])
+        self.assertEqual((False, "observed_total_over_ceiling"),
+                         ledger.record("t", {"total_tokens": 60}))
+        self.assertEqual(120, ledger.observed("t")["observed_total"])
+
+    def test_cost_accumulates_and_a_negative_cost_is_refused(self):
+        ledger = BudgetLedger(ceiling=Budget(max_cost_usd=1.0))
+        ledger.reserve("t", estimated_input=1, requested_output=1)
+        self.assertTrue(ledger.record("t", None, cost_usd=0.4)[0])
+        self.assertEqual((False, "cost_over_ceiling"), ledger.record("t", None, cost_usd=0.9))
+        for bad in (-0.1, -500.0, float("nan"), float("inf"), True, "1"):
+            with self.assertRaises(PolicyViolation, msg=repr(bad)):
+                ledger.record("t", None, cost_usd=bad)
+
+    def test_a_released_task_cannot_reset_its_ceiling(self):
+        # Releasing used to discard the recorded spend with it, so a task that
+        # blew its ceiling could be released and re-reserved at a clean one (D3).
+        ledger = BudgetLedger(ceiling=Budget(max_total_tokens=100))
+        ledger.reserve("r", estimated_input=1, requested_output=1)
+        self.assertEqual((False, "observed_total_over_ceiling"),
+                         ledger.record("r", {"total_tokens": 150}))
+        ledger.release("r")
+        self.assertEqual((False, "observed_total_over_ceiling"),
+                         ledger.reserve("r", estimated_input=1, requested_output=1))
+        # A fresh task is unaffected.
+        self.assertTrue(ledger.reserve("fresh", estimated_input=1, requested_output=1)[0])
+
+    def test_a_ledger_with_no_ceiling_is_refused_at_construction(self):
+        # ``BudgetLedger(ceiling=None)`` used to survive construction and crash
+        # with AttributeError on the first reserve (D6).  An explicit per-call
+        # ``ceiling=None`` still means "use this ledger's own".
+        with self.assertRaises(PolicyViolation):
+            BudgetLedger(ceiling=None)
+        ledger = BudgetLedger(ceiling=Budget(max_total_tokens=100))
+        self.assertTrue(ledger.reserve("t", estimated_input=1, requested_output=1,
+                                       ceiling=None)[0])
+        with self.assertRaises(PolicyViolation):
+            ledger.reserve("t2", estimated_input=1, requested_output=1, ceiling="nope")
+
+    def test_a_hostile_usage_object_fails_typed(self):
+        # An int/str usage used to reach .get and raise AttributeError; a None
+        # *value* used to reach a comparison and raise TypeError (D7).
+        ledger = BudgetLedger(ceiling=Budget(max_total_tokens=100))
+        ledger.reserve("t", estimated_input=1, requested_output=1)
+        for bad in (5, "text", [], ("a",), {"total_tokens": None}, {"total_tokens": "5"},
+                    {"total_tokens": True}, {"total_tokens": -1}, {"nonsense": 1}):
+            with self.assertRaises(PolicyViolation, msg=repr(bad)):
+                ledger.record("t", bad)
+        # An empty report is legitimate: a ChatReply may record no usage keys.
+        self.assertTrue(ledger.record("t", {})[0])
+
+    def test_ceilings_are_bounded_above_as_well_as_below(self):
+        # 10**308 tokens is not a ceiling, and 10**400 used to crash with a
+        # bare OverflowError (D5).
+        for bad in (dict(max_total_tokens=10 ** 13), dict(max_input_tokens=10 ** 13),
+                    dict(max_cost_usd=10 ** 400), dict(max_cost_usd=-1.0),
+                    dict(max_cost_usd=float("nan"))):
+            with self.assertRaises(PolicyViolation, msg=str(bad)):
+                Budget(**bad).assert_valid()
+
+    def test_cooldown_state_is_bounded_and_keys_validated(self):
+        tracker = CooldownTracker()
+        for index in range(MAX_COOLDOWNS + 200):
+            tracker.cool("p{}".format(index % 97), "m{}".format(index), now=1000.0 + index)
+        self.assertLessEqual(len(tracker._until), MAX_COOLDOWNS)
+        for bad in (("", "m"), (None, "m"), ("x" * 200, "m"), ("p", 5)):
+            with self.assertRaises(PolicyViolation, msg=repr(bad)):
+                tracker.cool(bad[0], bad[1], now=1000.0)
 
     def test_a_reviewed_task_releases_its_reservation(self):
         from boru.config import CoreConfig, ProviderConfig

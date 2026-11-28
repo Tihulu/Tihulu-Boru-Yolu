@@ -24,10 +24,14 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .errors import PolicyViolation
 from .policy import OPTIMIZATION_MODES
+from .types import COMPLEXITY_LEVELS
 from .registry import UNKNOWN, ModelRecord, ModelRegistry
 
 #: Failure categories that justify trying the next candidate.
 RETRYABLE = frozenset({"timeout", "unavailable", "rate_limited", "server_error"})
+#: A task's context window request is bounded: no real prompt is 10**400
+#: tokens, and an unbounded request is a DoS-shaped input, not a hint.
+MAX_REQUIRED_CONTEXT = 10 ** 7
 
 #: Failure categories that must never trigger another attempt.
 TERMINAL = frozenset({"policy_denied", "invalid_response", "request_too_large"})
@@ -67,6 +71,22 @@ def _confidence(record: ModelRecord) -> int:
     if record.source == "verified":
         score += 2
     return score
+
+
+def _tag_set(tags: Any, label: str) -> set:
+    """A capability-tag set: bounded, hashable strings only.
+
+    ``set(tags)`` used to accept a list element and raise an untyped
+    ``TypeError: unhashable type``; a ``None`` element was worse, because
+    ``issuperset({None})`` is False and *every* candidate was silently filtered
+    out (review finding D13).
+    """
+    if not isinstance(tags, (list, tuple)):
+        raise PolicyViolation(label + " must be a sequence of strings")
+    for tag in tags:
+        if not isinstance(tag, str) or not tag.strip() or len(tag) > 64:
+            raise PolicyViolation(label + " must be bounded non-empty strings")
+    return set(tags)
 
 
 def _tags(record: ModelRecord, required: Sequence[str]) -> int:
@@ -177,9 +197,15 @@ class Router:
         if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or max_parallel < 1:
             raise PolicyViolation("max_parallel must be a positive integer")
         if required_context is not None and (
-            isinstance(required_context, bool) or not isinstance(required_context, int) or required_context < 1
+            isinstance(required_context, bool) or not isinstance(required_context, int)
+            or not 1 <= required_context <= MAX_REQUIRED_CONTEXT
         ):
-            raise PolicyViolation("required_context must be a positive integer")
+            raise PolicyViolation("required_context must be a positive integer at most "
+                                  + str(MAX_REQUIRED_CONTEXT))
+        if complexity not in COMPLEXITY_LEVELS:
+            # "junk" used to fall through to the BALANCED default silently.
+            raise PolicyViolation("unknown complexity: " + str(complexity))
+        _tag_set(required_tags, "required_tags")
         local_only = inference_scope == "LOCAL_ONLY"
         records = self.registry.candidates(tags=required_tags, local_only=local_only)
         if selected_provider or selected_model:

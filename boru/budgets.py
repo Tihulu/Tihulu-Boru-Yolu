@@ -26,6 +26,13 @@ CHARS_PER_TOKEN = 4
 #: In-flight reservations are bounded: a long-lived process must not accumulate
 #: them, and a reservation past its window is refused rather than remembered.
 MAX_RESERVATIONS = 1024
+#: A ceiling is an upper *and* a lower bound: a budget of 10**308 tokens is not
+#: a ceiling, and ``10**400`` used to crash with a bare OverflowError instead
+#: of a typed refusal (review finding D5).
+MAX_TOKEN_CEILING = 10 ** 12
+MAX_COST_CEILING_USD = 10.0 ** 9
+#: Cooldown state is bounded like every other map in Boru Core (finding D8).
+MAX_COOLDOWNS = 1024
 
 
 def estimate_tokens(text: str) -> int:
@@ -57,13 +64,22 @@ class Budget:
         errors: List[str] = []
         for name in ("max_input_tokens", "max_output_tokens", "max_total_tokens"):
             value = getattr(self, name)
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
-                errors.append(name + " must be a positive integer")
-        if self.max_cost_usd is not None and (
-            isinstance(self.max_cost_usd, bool) or not isinstance(self.max_cost_usd, (int, float))
-            or not math.isfinite(self.max_cost_usd) or self.max_cost_usd <= 0
-        ):
-            errors.append("max_cost_usd must be a positive number")
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                      or not 1 <= value <= MAX_TOKEN_CEILING):
+                errors.append(name + " must be a positive integer at most "
+                              + str(MAX_TOKEN_CEILING))
+        if self.max_cost_usd is not None:
+            # Positive *and* bounded, and bounded *before* conversion: a huge
+            # int used to raise a bare OverflowError out of the validation gate
+            # because ``math.isfinite`` was called on it first (review finding
+            # D5, the same fail-open crash the typed-contract review found).
+            if isinstance(self.max_cost_usd, bool) or not isinstance(self.max_cost_usd, (int, float)):
+                errors.append("max_cost_usd must be a positive number at most "
+                              + str(MAX_COST_CEILING_USD))
+            elif not 0 < self.max_cost_usd <= MAX_COST_CEILING_USD \
+                    or not math.isfinite(float(self.max_cost_usd)):
+                errors.append("max_cost_usd must be a positive number at most "
+                              + str(MAX_COST_CEILING_USD))
         if self.max_input_tokens and self.max_total_tokens and self.max_total_tokens < self.max_input_tokens:
             errors.append("max_total_tokens must cover max_input_tokens")
         if self.max_output_tokens and self.max_total_tokens and self.max_total_tokens < self.max_output_tokens:
@@ -81,6 +97,17 @@ class BudgetLedger:
     """Per-task reservation and recorded usage, in this process."""
 
     ceiling: Budget = field(default_factory=Budget)
+
+    def __post_init__(self) -> None:
+        # D6: ``BudgetLedger(ceiling=None)`` used to survive construction and
+        # then crash with AttributeError on the first reserve.  A ledger with
+        # no ceiling is not a thing, so it is refused at construction.
+        if not isinstance(self.ceiling, Budget):
+            raise PolicyViolation("ceiling must be a Budget")
+        self.ceiling.assert_valid()
+    #: Cumulative spend per task id, which survives ``release`` so a ceiling
+    #: cannot be reset by releasing and re-reserving (review finding D3).
+    _spent: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     _reserved: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def reserve(self, task_id: str, *, estimated_input: int, requested_output: int,
@@ -90,8 +117,24 @@ class BudgetLedger:
             raise PolicyViolation("estimated_input must be a non-negative integer")
         if isinstance(requested_output, bool) or not isinstance(requested_output, int) or requested_output < 1:
             raise PolicyViolation("requested_output must be a positive integer")
-        ceiling = ceiling or self.ceiling
+        # An explicit ``ceiling=None`` legitimately means "use this ledger's
+        # own ceiling"; the ledger's own ceiling must itself never be None,
+        # which is enforced in __post_init__ (review finding D6).
+        if ceiling is None:
+            ceiling = self.ceiling
+        if not isinstance(ceiling, Budget):
+            raise PolicyViolation("ceiling must be a Budget")
         ceiling.assert_valid()
+        # D3: spend is monotonic.  Releasing a reservation used to drop the
+        # recorded spend with it, so a task that blew its ceiling could simply
+        # be released and re-reserved at a clean one.  The cumulative figure
+        # survives release and is re-checked here.
+        spent = self._spent.get(label)
+        if spent is not None:
+            if ceiling.max_total_tokens and spent["total"] > ceiling.max_total_tokens:
+                return False, "observed_total_over_ceiling"
+            if ceiling.max_cost_usd and spent["cost"] > ceiling.max_cost_usd:
+                return False, "cost_over_ceiling"
         while len(self._reserved) >= MAX_RESERVATIONS:
             # drop the oldest reservation: its usage was recorded or its task
             # is long finished, and a stale record must not outlive the window
@@ -112,45 +155,96 @@ class BudgetLedger:
 
     def record(self, task_id: str, usage: Optional[Mapping[str, int]],
                cost_usd: Optional[float] = None) -> Tuple[bool, str]:
-        """Recheck ceilings against actually reported usage."""
+        """Recheck ceilings against actually reported usage.
+
+        Usage **accumulates**: five reports of 99 tokens under a 100-token
+        ceiling are five refusals, not one.  Each call used to overwrite the
+        previous figure, which made a ceiling that any caller could satisfy
+        repeatedly bound nothing (review finding D2).
+        """
         label = _bounded_id(task_id)
         entry = self._reserved.get(label)
         if entry is None:
             raise PolicyViolation("task has no reservation")
-        ceiling = entry.get("ceiling") or self.ceiling
+        ceiling = entry.get("ceiling")
+        if ceiling is None:
+            ceiling = self.ceiling
+        # D7: an int/str/None-valued usage object used to reach ``.get`` and
+        # raise an untyped AttributeError, and a ``None`` *value* used to reach
+        # a comparison and raise an untyped TypeError.
+        if usage is not None and not isinstance(usage, Mapping):
+            raise PolicyViolation("usage must be a mapping of token counts")
+        if usage is not None:
+            # D7: an unknown usage key used to be ignored.  ChatReply already
+            # refuses one ("unknown usage key"), so the ledger must agree with
+            # the provider contract rather than silently dropping it.
+            unknown = sorted(set(usage) - {"input_tokens", "output_tokens", "total_tokens"})
+            if unknown:
+                raise PolicyViolation("unknown usage key: " + ", ".join(unknown))
+        # An empty mapping is *not* a malformed report: a ChatReply that records
+        # no usage keys legitimately produces one, and refusing it would break
+        # the shipped path.  ``None`` means "no usage on this call"; a
+        # non-mapping ``usage`` is refused below (review finding D7).
+        total = 0
         if usage:
-            total = 0
+            # D7: a recorded key whose value is ``None`` used to be skipped and
+            # then assigned straight into the total, raising an untyped
+            # TypeError.  A key that is present must carry a valid count.
             for key in ("input_tokens", "output_tokens", "total_tokens"):
-                value = usage.get(key)
-                if value is None:
+                if key not in usage:
                     continue
+                value = usage[key]
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise PolicyViolation("usage values must be non-negative integers")
-                total = max(total, value) if key == "total_tokens" else total
             if "total_tokens" in usage:
                 total = usage["total_tokens"]
             else:
                 total = int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
-            entry["observed_total"] = total
-            if ceiling.max_total_tokens and total > ceiling.max_total_tokens:
-                return False, "observed_total_over_ceiling"
-            if ceiling.max_input_tokens and usage.get("input_tokens") is not None \
-                    and usage["input_tokens"] > ceiling.max_input_tokens:
-                return False, "observed_input_over_ceiling"
-            if ceiling.max_output_tokens and usage.get("output_tokens") is not None \
-                    and usage["output_tokens"] > ceiling.max_output_tokens:
-                return False, "observed_output_over_ceiling"
+        reported_cost = None
         if cost_usd is not None:
-            if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) or not math.isfinite(cost_usd):
-                raise PolicyViolation("cost_usd must be a finite number")
-            entry["observed_cost"] = float(cost_usd)
-            if ceiling.max_cost_usd and float(cost_usd) > ceiling.max_cost_usd:
-                return False, "cost_over_ceiling"
+            # D5: a negative cost is a *credit* that offsets other spend.
+            if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) \
+                    or not math.isfinite(cost_usd) or cost_usd < 0:
+                raise PolicyViolation("cost_usd must be a non-negative finite number")
+            reported_cost = float(cost_usd)
+        previous_total = entry.get("observed_total") or 0
+        previous_cost = entry.get("observed_cost") or 0.0
+        new_total = previous_total + total
+        new_cost = previous_cost + (reported_cost if reported_cost is not None else 0.0)
+        entry["observed_total"] = new_total
+        entry["observed_cost"] = new_cost
+        spent = self._spent.setdefault(label, {"total": 0, "cost": 0.0})
+        spent["total"] = max(spent["total"], new_total)
+        spent["cost"] = max(spent["cost"], new_cost)
+        if ceiling.max_total_tokens and new_total > ceiling.max_total_tokens:
+            return False, "observed_total_over_ceiling"
+        if ceiling.max_input_tokens and usage is not None \
+                and usage.get("input_tokens") is not None \
+                and previous_total + usage["input_tokens"] > ceiling.max_input_tokens:
+            return False, "observed_input_over_ceiling"
+        if ceiling.max_output_tokens and usage is not None \
+                and usage.get("output_tokens") is not None \
+                and previous_total + usage["output_tokens"] > ceiling.max_output_tokens:
+            return False, "observed_output_over_ceiling"
+        if ceiling.max_cost_usd and new_cost > ceiling.max_cost_usd:
+            return False, "cost_over_ceiling"
         return True, ""
 
     def release(self, task_id: str) -> None:
-        """Drop one task's reservation once its usage is recorded (idempotent)."""
-        self._reserved.pop(_bounded_id(task_id), None)
+        """Drop one task's reservation once its usage is recorded (idempotent).
+
+        The *cumulative* spend outlives the reservation: releasing used to
+        discard the recorded spend with it, so a task that exceeded its ceiling
+        could be released and re-reserved at a clean one (review finding D3).
+        """
+        label = _bounded_id(task_id)
+        entry = self._reserved.pop(label, None)
+        if entry is not None:
+            spent = self._spent.setdefault(label, {"total": 0, "cost": 0.0})
+            spent["total"] = max(spent["total"], entry.get("observed_total") or 0)
+            spent["cost"] = max(spent["cost"], entry.get("observed_cost") or 0.0)
+            while len(self._spent) > MAX_RESERVATIONS:
+                self._spent.pop(next(iter(self._spent)), None)
 
     def observed(self, task_id: str) -> Dict[str, Any]:
         entry = self._reserved.get(_bounded_id(task_id))
@@ -168,25 +262,52 @@ class CooldownTracker:
         self.seconds = float(seconds)
         self._until: Dict[Tuple[str, str], float] = {}
 
+    def _key(self, provider: str, model_id: str) -> Tuple[str, str]:
+        # D8: the key is validated like every other identifier here.  A
+        # 200 000-character key and a ``None`` provider were both stored, and
+        # ``active()`` sorted over an unbounded map on every call.
+        for name, value in (("provider", provider), ("model_id", model_id)):
+            if not isinstance(value, str) or not value.strip() or len(value) > 128:
+                raise PolicyViolation(name + " must be a bounded non-empty string")
+        return (provider, model_id)
+
     def cool(self, provider: str, model_id: str, *, now: Optional[float] = None, seconds: Optional[float] = None) -> None:
         import time
 
+        key = self._key(provider, model_id)
         stamp = time.time() if now is None else now
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+            raise PolicyViolation("now must be a finite timestamp")
         duration = self.seconds if seconds is None else seconds
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 1 <= duration <= 3600:
             raise PolicyViolation("cooldown seconds must be 1..3600")
-        self._until[(provider, model_id)] = stamp + float(duration)
+        # The map is bounded like every other one in this module: expired
+        # entries are dropped as new ones arrive, and a flood cannot grow it
+        # without limit (review finding D8).
+        self._prune(stamp)
+        self._until[key] = stamp + float(duration)
+
+    def _prune(self, stamp: float) -> None:
+        for key in [k for k, until in self._until.items() if until <= stamp]:
+            self._until.pop(key, None)
+        while len(self._until) >= MAX_COOLDOWNS:
+            self._until.pop(next(iter(self._until)), None)
 
     def available(self, provider: str, model_id: str, *, now: Optional[float] = None) -> bool:
         import time
 
         stamp = time.time() if now is None else now
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+            raise PolicyViolation("now must be a finite timestamp")
         return stamp >= self._until.get((provider, model_id), 0.0)
 
     def active(self, *, now: Optional[float] = None) -> List[Tuple[str, str]]:
         import time
 
         stamp = time.time() if now is None else now
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+            raise PolicyViolation("now must be a finite timestamp")
+        self._prune(stamp)
         return sorted(key for key, until in self._until.items() if until > stamp)
 
 
