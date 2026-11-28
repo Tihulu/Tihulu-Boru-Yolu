@@ -37,6 +37,18 @@ class TaskState(str, Enum):
         return self.value
 
 
+#: States whose outcome is decided: no *new* work is dispatched from them.  This
+#: is **not** the same as "no outgoing transitions": ``DONE`` and ``CANCELLED``
+#: have none, while ``FAILED`` has exactly one lawful exit, back to
+#: ``CLASSIFIED``, which re-plans the **same** envelope — the same four policy
+#: axes, the same budgets and the same grants.  A failed task is therefore not a
+#: permission grant, and the name said otherwise, which is the kind of thing a
+#: future caller would rely on wrongly.
+TERMINAL_STATES = frozenset({TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED})
+
+#: States with no outgoing transition at all.
+FINAL_STATES = frozenset({TaskState.DONE, TaskState.CANCELLED})
+
 #: Allowed source -> target transitions.  Anything absent is rejected.
 ALLOWED_TRANSITIONS: Dict[TaskState, Tuple[TaskState, ...]] = {
     TaskState.CREATED: (TaskState.CLASSIFIED, TaskState.HOLD, TaskState.CANCELLED, TaskState.FAILED),
@@ -51,9 +63,6 @@ ALLOWED_TRANSITIONS: Dict[TaskState, Tuple[TaskState, ...]] = {
     TaskState.CANCELLED: (),
     TaskState.HOLD: (TaskState.CLASSIFIED, TaskState.PLANNED, TaskState.QUEUED, TaskState.CANCELLED, TaskState.FAILED),
 }
-
-TERMINAL_STATES = frozenset({TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED})
-
 
 def can_transition(source: TaskState, target: TaskState) -> bool:
     """Return True only for an explicitly allowed transition."""
