@@ -2662,3 +2662,61 @@ already-proven invariants, and do not change a design without authority).
 against the fixtures (`same agent_id across tasks`; ``submit()`` not enforcing
 ``max_records``). Both are intentional contracts. This is the same trap the sixth
 review set — a test-level "inconsistency" that is really the documented design.
+
+---
+
+### 2026-11-28 — Nine adversarial findings on the typed contracts closed and CI green (head `c07124c`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`d8875ff..60e2c45..c07124c`. Remote head re-verified with `git ls-remote` →
+`c07124c749b48ab1a5e7516ba5707ec0d62b191e`, identical to local.
+
+**The audit.** A subagent audited `boru/policy.py` and `boru/types.py`
+adversarially: 49 reproducer scripts written to `/tmp/audit/` and executed, not
+read. **9 defects confirmed with reproducers**, 12 properties verified clean
+(the four axes are genuinely orthogonal — verified 12 ways).
+
+**All nine closed.** Each is pinned by a regression test that runs the original
+reproducer (`tests/test_typed_contracts.py::PayloadGateReviewRegressions`, 9
+tests). A re-run of the full 49-probe script now reports **48 closed, 1 recorded
+as design**:
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D1 | huge int crashed the payload validator with untyped `OverflowError` — the gate failed **open** | fail-open | bound compared before `math.isfinite`; typed `ContractError` |
+| D2 | the "no private field at any depth" gate was an exact-match denylist — `raw_stdout `, `Raw_Stdout`, `access_token`, `api<zwsp>key` all accepted | **privacy boundary launderable** | keys normalised (laundering chars → separators, runs collapse, casefold) + denylist names the confusable spellings |
+| D3 | `AgentResult.from_dict` never validated; `dict(pair_list)` smuggled a forbidden key past the gate | inbound unvalidated | validates like `TaskEnvelope.from_dict`; bare strings refused |
+| D4 | `TaskEnvelope.from_dict` coerced `tuple("text")` → characters; untyped `TypeError`/`ValueError` on the CLI entry point | silent coercion | typed `ContractError` |
+| D5 | a task could claim cloud Shell + scoped disclosure with no preconditions | defence in depth | the envelope refuses what it can decide; sandbox/live consent stay on the Policy |
+| D6 | `child()` accepted unknown kwargs (untyped `TypeError`), malformed overrides, dropped `allowed_agent_ids`, let a child rewrite parentage/requester/consent | derived-permission widen | validated gate protecting 4 axes + 3 lineage fields |
+| D7 | ids/goal unbounded, revisions untyped, budgets/priority unvalidated, `evidence_refs` unchecked | unbounded input | every field bounded and typed |
+| D8 | `Policy.as_dict()` wrote only 4 of 13 fields — a save/load cycle **widened** `max_agents`/`max_retries`/`max_result_fields` back to defaults | latent guard-rail widening | complete projection; round trip verified |
+| D9 | axis identity decided by caller `__eq__` — a `str` subclass reported LOCAL_ONLY while `allows_remote_inference()` answered True | identity spoof | exact type + exact value |
+
+**Recorded, not fixed (honest):** the one remaining probe — an envelope
+claiming `CLOUD_SHELL_TRUSTED` + `SCOPED_APPROVED` + `CLOUD_ALLOWED` — is
+**internally consistent as far as the envelope can tell**, because sandbox and
+live-consent flags live on the `Policy`, which owns them. Verified end-to-end
+(`/tmp/audit/d5_e2e.py`): under the default local-only policy the core refuses
+it with `PolicyViolation: task axes must match the approved policy` and queues
+nothing; under an owner-approved cloud-shell policy acceptance is the **correct**
+behaviour, sandbox and live consent being enabled. Overclaiming this as "fixed"
+would have been false.
+
+**The residual D2 limit, stated plainly:** the gate refuses documented
+confusable spellings, not *arbitrary* affixes. The stronger fix is an allowlist
+of releasable keys; that invents a vocabulary for optional adapters that do not
+yet exist, so it is an owner-facing design decision rather than an agent one.
+
+**F20 worked as designed.** Run `46180171771` failed because
+`docs/REVIEW_PACKAGE.md` still pinned `1ec3e40` while production code had moved
+on. That is the pin contract catching exactly what it exists to catch, not a
+false failure. The package was re-pinned to `60e2c45…` with the 889-test count
+and run `46180380856` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **889 tests OK** (879 + 10);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean;
+`scripts/acceptance_matrix.py` → `2 PASS offline, 10 HOLD, image acceptances: 0`.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
