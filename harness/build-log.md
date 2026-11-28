@@ -2973,3 +2973,53 @@ Durable verification loop running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Scheduler/worker findings closed, CI green (head `4ec6c4f`, run `46194633724`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`6974796..c14f25f..4ec6c4f`. Remote head re-verified with `git ls-remote` →
+`4ec6c4f4ade909e97b8855f7c5dfc5ae8a77c769`, identical to local.
+
+**Two defects found in my own probes of the remaining core primitives** (the
+fifth subagent is still auditing the CLI/dashboard/harness surface).
+
+* **`boru/scheduler.py`** — `AgentSpec.validate()` checked only length and
+  non-emptiness, so an `agent_id`, `task_id`, capability tag or dependency of
+  `"a\x00b"` was accepted. The ids are only labels, but a label carrying a
+  control character is the same identifier-laundering shape the rest of Boru
+  Core refuses, and these ids reach the durable audit ledger. All four fields
+  now refuse control characters.
+* **`boru/workers.py`** — `WorkerRegistry.create(scopes=...)` accepted a bare
+  string because a string is iterable, so `scopes="demo"` was silently split into
+  `('d', 'e', 'm', 'o')` — four one-character scopes that can never match a real
+  scope name, hiding the caller's mistake behind a plausible-looking record. A
+  scope list must now be a tuple.
+
+**Verified clean in the same probes (43 checks):**
+* a resource profile can never widen the policy ceiling — all three modes clamp
+  to `Policy(max_agents=2)`;
+* `max_large_local_models` refuses `-1`, `True`, `"2"`, `2.0` and `99`;
+* a plan larger than the agent ceiling is unconstructible: `acquire()` refuses;
+* eviction never touches an unrelated owner and leaves `agents_active` unchanged;
+* the broker's request surface denies all 18 malformed request shapes with a
+  typed reason and records each one, and refuses a replayed nonce, a wider
+  worker scope, an unknown grant, a level above the grant, a revoked identity and
+  an untrusted clock;
+* the worker registry refuses 8 hostile ids and 8 hostile scope lists, keeps the
+  256-bit secret out of every read path, and is bounded.
+
+**Three near-miss traps avoided, recorded as the sixth review's lesson:** the
+`max_large_local_models=0` case, the "model was released" assertion and the
+`nonce_replayed` reason were all correct behaviour my probe expected wrongly, and
+checking the fixtures first avoided changing working code.
+
+**F20 caught it again.** Run `46194442324` failed on the pin; re-pinned to
+`c14f25f…` with the 925-test count; run `46194633724` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **925 tests OK** (920 + 5);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
