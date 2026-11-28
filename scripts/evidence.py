@@ -28,13 +28,32 @@ TESTS = [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
 CHECKS = [sys.executable, str(ROOT / "scripts" / "check_project.py")]
 
 
-def _run(argv):
-    proc = subprocess.run(argv, cwd=str(ROOT), capture_output=True, text=True, timeout=900)
+def _run(argv, budget=900):
+    """Run a child under a budget and report a typed failure when it expires.
+
+    A child that outlives its budget used to raise ``subprocess.TimeoutExpired``
+    out of ``evidence()`` as a raw traceback (audit round 8, D12).  It now
+    reports the same shape a failing child reports, which the matrix reads as
+    HOLD rather than PASS.
+    """
+    try:
+        proc = subprocess.run(argv, cwd=str(ROOT), capture_output=True, text=True,
+                              timeout=budget)
+    except subprocess.TimeoutExpired:
+        return 124, "evidence: child exceeded the {}s budget".format(budget)
+    except OSError as exc:
+        return 126, "evidence: child cannot run: " + type(exc).__name__
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def _commit():
-    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ROOT), capture_output=True, text=True)
+def _commit(budget=60):
+    # The same bound as every other child: a hung `git` used to block the whole
+    # evidence run indefinitely with no interruptible limit (D12).
+    try:
+        proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=budget)
+    except (subprocess.TimeoutExpired, OSError):
+        return "unknown"
     return proc.stdout.strip() or "unknown"
 
 
@@ -87,7 +106,11 @@ def evidence(quick: bool = False) -> dict:
     check_code, check_out = _run(CHECKS)
     demo_code, demo_out = _run([sys.executable, "-m", "boru", "demo"])
     if quick:
-        test_code, test_count = 0, -1
+        # D10: the quick block used to hard-code a PASS exit status and then
+        # report ("PASS", -1) as the suite result, which is a pass with no
+        # measurement behind it.  A check that did not run reports that it did
+        # not run, and the matrix refuses the row.
+        test_code, test_count = None, -1
         install = {"install": "SKIPPED", "demo": "PASS", "uninstall": "SKIPPED"}
     else:
         test_code, test_out = _run(TESTS)
@@ -99,7 +122,11 @@ def evidence(quick: bool = False) -> dict:
         "platform": "linux-" + os.uname().machine if hasattr(os, "uname") else "unknown",
         "checks": {
             "static_manifest": "PASS" if check_code == 0 else "FAIL",
-            "unit_tests": ("PASS" if test_code == 0 else "FAIL", test_count),
+            # D10: a check that did not run reports SKIPPED, never a PASS.  The
+            # matrix refuses a row whose check is not a PASS, so a skipped check
+            # can no longer masquerade as a measurement.
+            "unit_tests": (("PASS" if test_code == 0 else "FAIL") if test_code is not None
+                           else "SKIPPED", test_count),
             "offline_demo": "PASS" if demo_code == 0 and '"REVIEW"' in demo_out else "FAIL",
         },
         "install": install,

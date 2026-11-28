@@ -53,10 +53,42 @@ def _emit(title, payload):
     sys.stdout.write(json.dumps({title: payload}, sort_keys=True, indent=2) + "\n")
 
 
+#: The response fields that may appear in a pilot evidence block. The module's
+#: own promise is "object IDs, decisions and denial reasons, never a token, a
+#: path or a private payload" (audit round 8, D6): a real GitHub response
+#: carries issue titles, file contents, commit messages and the GET /user
+#: identity, so anything outside this allow-list is a private payload.
+RELEASABLE_FIELDS = frozenset({
+    "id", "number", "sha", "ref", "draft", "state", "status",
+    "decision", "allowed", "reason", "operation", "path_kind",
+})
+
+
+def _releasable(value, depth=0):
+    """Project a provider response to identifiers and decisions only."""
+    if depth > 3:
+        return None
+    if isinstance(value, dict):
+        return {key: _releasable(item, depth + 1)
+                for key, item in value.items()
+                if isinstance(key, str) and key in RELEASABLE_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return [_releasable(item, depth + 1) for item in value][:64]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        # Every string is bounded and stripped of the characters a private
+        # payload would carry: a path, a URL and a token all have a shape.
+        if isinstance(value, str):
+            if len(value) > 128 or "/" in value or ":" in value:
+                return None
+            return value
+        return value
+    return None
+
+
 def _run(step, call):
     """One pilot step: a typed outcome, never a traceback."""
     try:
-        value = call()
+        value = _releasable(call())
         return {"decision": "allow", "value": value}
     except ConnectorDenied as exc:
         return {"decision": "deny", "reason": str(exc)}

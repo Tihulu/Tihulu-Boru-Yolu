@@ -129,6 +129,13 @@ def main() -> int:
         problems.extend(validate_example(config))
     except (OSError, json.JSONDecodeError) as exc:
         problems.append("sample config invalid: " + type(exc).__name__)
+    except RecursionError:
+        # A deeply-nested document used to raise out of json.loads as a raw
+        # traceback (audit round 8, D11), which violates the "typed error, never
+        # a traceback" contract this script exists to enforce.
+        problems.append("sample config invalid: RecursionError (nested too deeply)")
+    except Exception as exc:  # noqa: BLE001 - the same typed-failure contract
+        problems.append("sample config invalid: " + type(exc).__name__)
     try:
         problems.extend(scan_english_text())
     except Exception as exc:  # pragma: no cover - git unavailable outside a checkout

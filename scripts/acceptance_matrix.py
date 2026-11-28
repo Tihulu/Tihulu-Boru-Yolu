@@ -217,26 +217,90 @@ def report(quick: bool = False, run_install: bool = False) -> Dict[str, Any]:
     for row in MATRIX:
         out = dict(row)
         if row["id"] == "M09":
-            out["status"] = "PASS" if listener.get("ok") else "HOLD"
-            out["detail"] = listener
+            # D9: the row used to restate the child's own `ok` boolean. Its
+            # `expected` names three conditions, and the child reports a field
+            # for each, so they are re-derived here rather than trusted: a
+            # listener that claims `ok: true` while binding a public port is
+            # refused, and a missing field is a refusal, not a pass.
+            # The five fields scripts/listener_check.py actually reports for
+            # this row's `expected`; an autocla im field would pass vacuously.
+            conditions = {
+                "bound_is_loopback": bool(listener.get("bound_is_loopback")),
+                "public_bind_refused": bool(listener.get("public_bind_refused")),
+                "port_released_after_stop": bool(listener.get("port_released_after_stop")),
+                "port_bound": bool(listener.get("port_bound")),
+                "no_thread_survives_stop": bool(listener.get("no_thread_survives_stop")),
+            }
+            missing = sorted(name for name, held in conditions.items() if not held)
+            if missing:
+                out["status"] = "HOLD"
+                out["detail"] = {"reason": "not every bind condition held: "
+                                           + ", ".join(missing),
+                                 "reported": listener}
+            else:
+                out["status"] = "PASS"
+                out["detail"] = listener
         elif row["id"] == "M03":
-            ok = bool(demo.get("state") or demo.get("status"))
-            out["status"] = "PASS" if ok else "HOLD"
-            out["detail"] = demo if ok else {"reason": "demo did not report REVIEW",
-                                             "exit": demo.get("exit")}
+            # D7: any truthy state string used to pass this row.  Its own
+            # `expected` names three conditions - REVIEW, evidence_class
+            # simulated and live_acceptance HOLD - and all three are now
+            # required, so no single self-reported field can carry the row.
+            wanted = {"state": "REVIEW", "evidence_class": "simulated",
+                      "live_acceptance": "HOLD"}
+            missing = {key: value for key, value in wanted.items()
+                       if demo.get(key) != value}
+            if missing:
+                out["status"] = "HOLD"
+                out["detail"] = {"reason": "demo did not prove " + ", ".join(
+                    "{}={}".format(key, value) for key, value in sorted(missing.items())),
+                    "reported": demo}
+            else:
+                out["status"] = "PASS"
+                out["detail"] = demo
         elif row["id"] == "M05":
+            # D8: only the unit-suite check used to be inspected, so a FAIL in
+            # the static manifest or the offline demo still passed this row.
+            # "All mandatory checks PASS" means precisely that.
             checks = evidence.get("checks") if isinstance(evidence, dict) else None
-            unit = checks.get("unit_tests") if isinstance(checks, dict) else None
+            required = ("unit_tests", "static_manifest", "offline_demo")
+            failed = []
+            for name in required:
+                value = checks.get(name) if isinstance(checks, dict) else None
+                if isinstance(value, (tuple, list)):
+                    passed = len(value) >= 1 and value[0] == "PASS"
+                else:
+                    passed = value == "PASS"
+                if not passed:
+                    failed.append(name)
             # unit_tests is the tuple ("PASS", 865); anything else means the
             # suite did not run on this evidence block.
-            ok = isinstance(unit, (tuple, list)) and len(unit) == 2 and unit[0] == "PASS" \
-                and isinstance(unit[1], int) and unit[1] > 0
-            out["status"] = "PASS" if ok else "HOLD"
-            out["detail"] = evidence if ok else {
-                "reason": "the full suite did not run in this evidence block; "
-                          "run scripts/evidence.py without --quick"}
+            unit = checks.get("unit_tests") if isinstance(checks, dict) else None
+            counted = isinstance(unit, (tuple, list)) and len(unit) == 2 \
+                and unit[0] == "PASS" and isinstance(unit[1], int) and unit[1] > 0
+            if failed or not counted:
+                out["status"] = "HOLD"
+                out["detail"] = {
+                    "reason": "not every mandatory check passed"
+                              + ("; " + ", ".join(failed) + " FAIL" if failed else "")
+                              + ("" if counted else "; the suite count is not a measurement"),
+                    "checks": checks}
+            else:
+                out["status"] = "PASS"
+                out["detail"] = evidence
         elif row["id"] == "M01":
-            out["status"], out["detail"] = _status_from(ev_block, "install")
+            # D8: the row is defined as the install+uninstall round trip, but only
+            # the install half was read, so `install: PASS` with `demo: FAIL,
+            # uninstall: FAIL` still passed.  Both halves are now required, and
+            # the dry-run install the script itself performs re-checks them.
+            install_only = _status_from(ev_block, "install")
+            uninstall = _status_from(ev_block, "uninstall")
+            if install_only[0] == "PASS" and uninstall[0] == "PASS":
+                out["status"], out["detail"] = install_only
+            else:
+                out["status"] = "HOLD"
+                out["detail"] = {"reason": "the install+uninstall round trip did not "
+                                           "complete on its own evidence",
+                                 "install": install_only[1], "uninstall": uninstall[1]}
             if install:
                 out["install_round_trip"] = install
         elif row["id"] == "M04":
@@ -318,9 +382,13 @@ def main(argv=None) -> int:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     else:
         sys.stdout.write(render(payload) + "\n")
-    # A HOLD row is never an exit-0 "all passed": the exit code reports only the
-    # rows this repository could actually prove.
-    return 0
+    # D14: the exit code now carries what the report proved.  A report in which
+    # nothing at all could be proved exits non-zero, so a CI gate on exit status
+    # cannot pass a report that proved nothing.  A partially-proved report still
+    # exits 0, because a partial offline proof is exactly what this repository
+    # can produce without a clean image.
+    proved = sum(1 for row in payload["rows"] if row["status"] == "PASS")
+    return 0 if proved > 0 else 3
 
 
 if __name__ == "__main__":

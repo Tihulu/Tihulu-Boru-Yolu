@@ -38,9 +38,12 @@ QUICK_EVIDENCE = {
 }
 GOOD_LISTENER = {"ok": True, "bound_address_class": "loopback",
                  "bound_is_loopback": True, "public_bind_refused": True,
-                 "port_released_after_stop": True,
+                 "port_released_after_stop": True, "port_bound": True,
                  "no_thread_survives_stop": True}
-GOOD_DEMO = {"state": "REVIEW", "evidence_class": "simulated"}
+# The real `boru demo` emits exactly these three fields plus metadata, and
+# M03's own `expected` names all three - so a fixture missing one of them is
+# exactly the partial-evidence shape the row now refuses (audit round 8, D7).
+GOOD_DEMO = {"state": "REVIEW", "evidence_class": "simulated", "live_acceptance": "HOLD"}
 
 
 class AcceptanceMatrixContractTests(unittest.TestCase):
@@ -67,6 +70,56 @@ class AcceptanceMatrixContractTests(unittest.TestCase):
             self.assertTrue(row["record"], row["id"])
 
     # -- the PASS/HOLD contract ---------------------------------------------
+
+    def test_a_truthy_state_alone_does_not_pass_m03(self):
+        # D7: any truthy state string used to carry the row.
+        for demo in ({"state": "FAILED"}, {"status": "whatever"},
+                     {"state": "REVIEW"}, {"state": "REVIEW",
+                                           "evidence_class": "simulated",
+                                           "live_acceptance": "PASS"}):
+            payload = self._report(demo=demo)
+            row = next(r for r in payload["rows"] if r["id"] == "M03")
+            self.assertEqual("HOLD", row["status"], demo)
+
+    def test_a_failing_mandatory_check_does_not_pass_m05(self):
+        # D8: only the unit suite used to be inspected.
+        base = dict(GOOD_EVIDENCE)
+        for failing in ("static_manifest", "offline_demo"):
+            checks = dict(GOOD_EVIDENCE["checks"])
+            checks[failing] = "FAIL"
+            payload = self._report(evidence=dict(base, checks=checks))
+            row = next(r for r in payload["rows"] if r["id"] == "M05")
+            self.assertEqual("HOLD", row["status"], failing)
+
+    def test_a_skipped_suite_does_not_pass_m05(self):
+        # D10: a check that did not run used to report a PASS.
+        checks = dict(GOOD_EVIDENCE["checks"])
+        checks["unit_tests"] = ("SKIPPED", -1)
+        payload = self._report(evidence=dict(GOOD_EVIDENCE, checks=checks))
+        row = next(r for r in payload["rows"] if r["id"] == "M05")
+        self.assertEqual("HOLD", row["status"])
+
+    def test_an_incomplete_round_trip_does_not_pass_m01(self):
+        # D8: M01 is the install+uninstall round trip.
+        for half in ({"install": "PASS", "demo": "PASS", "uninstall": "FAIL"},
+                     {"install": "FAIL", "demo": "PASS", "uninstall": "PASS"},
+                     {"install": "SKIPPED", "demo": "PASS", "uninstall": "SKIPPED"}):
+            payload = self._report(evidence=dict(GOOD_EVIDENCE, install=half))
+            row = next(r for r in payload["rows"] if r["id"] == "M01")
+            self.assertEqual("HOLD", row["status"], half)
+
+    def test_a_claimed_ok_does_not_pass_m09(self):
+        # D9: the row used to restate the child's own ok boolean.
+        liar = dict(GOOD_LISTENER)
+        liar["bound_is_loopback"] = False
+        payload = self._report(listener=liar)
+        row = next(r for r in payload["rows"] if r["id"] == "M09")
+        self.assertEqual("HOLD", row["status"])
+        missing = {name for name in GOOD_LISTENER if name != "ok"}
+        payload = self._report(listener={"ok": True})
+        row = next(r for r in payload["rows"] if r["id"] == "M09")
+        self.assertEqual("HOLD", row["status"])
+        self.assertTrue(set(missing))
 
     def test_full_evidence_proves_the_five_offline_rows(self):
         payload = self._report()

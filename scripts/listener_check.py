@@ -50,8 +50,17 @@ def main(argv=None) -> int:
 
     baseline = sum(1 for thread in threading.enumerate() if thread.is_alive())
     engine = BoruCore(CoreConfig(providers=(ProviderConfig(kind="mock"),)))
+    dashboard = None
     try:
-        dashboard = BoruDashboard(engine)
+        try:
+            dashboard = BoruDashboard(engine)
+        except Exception:
+            # D13: a constructor failure (the real ::1 host raises OSError via
+            # gaierror) used to leave a listening socket behind, because the
+            # dashboard was only stopped on the success path.  The socket is
+            # closed here before the failure propagates.
+            engine.close()
+            raise
         host, port = dashboard.start()
         evidence["bound_address_class"] = _classify(host)
         evidence["bound_is_loopback"] = _classify(host) == "loopback"
@@ -82,6 +91,13 @@ def main(argv=None) -> int:
         evidence["no_thread_survives_stop"] = (
             evidence["threads_after_stop"] <= baseline)
     finally:
+        # The dashboard is stopped wherever the failure happened, so the port is
+        # released and no thread survives even when a check fails (D13).
+        if dashboard is not None:
+            try:
+                dashboard.stop()
+            except Exception:  # noqa: BLE001 - best-effort release, never a leak
+                pass
         engine.close()
 
     ok = (evidence["bound_is_loopback"] and evidence["public_bind_refused"]
