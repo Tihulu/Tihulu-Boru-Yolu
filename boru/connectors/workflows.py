@@ -15,6 +15,7 @@ this module opens a listener, dispatches by itself, or reads secrets.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -24,6 +25,10 @@ from ..errors import ConnectorDenied
 INPUT_TYPES = ("string", "boolean", "choice", "number", "environment")
 MAX_INPUTS = 16
 MAX_VALUE_CHARS = 512
+#: A numeric input is bounded like every other number Boru accepts: ``inf`` and
+#: ``nan`` used to pass the type check, and an unbounded int used to pass at any
+#: magnitude (review finding of this round).
+MAX_NUMERIC_INPUT = 10 ** 12
 
 
 @dataclass(frozen=True)
@@ -123,6 +128,14 @@ def validate_dispatch_inputs(declared: Optional[Mapping[str, Any]],
         if kind == "number":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return False, "input_type_mismatch"
+            # The bound is compared *before* any float conversion: an int this
+            # large raises a bare OverflowError out of ``math.isfinite``, which
+            # is the fail-open crash this codebase has now hit four times.
+            if isinstance(value, int):
+                if not -MAX_NUMERIC_INPUT <= value <= MAX_NUMERIC_INPUT:
+                    return False, "input_out_of_range"
+            elif not math.isfinite(value):
+                return False, "input_out_of_range"
             minimum = spec.get("minimum")
             maximum = spec.get("maximum")
             if isinstance(minimum, (int, float)) and value < minimum:
