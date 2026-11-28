@@ -2834,3 +2834,79 @@ Background verification loop still running, one evidence line per 30 minutes in
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-28 — Router/registry/budget findings closed, CI green (head `f9b09ae`, run `46189894576`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`06ec30f..1712b42..f9b09ae`. Remote head re-verified with `git ls-remote` →
+`f9b09aee8efe0d5f378d33b76ed31977cb7da0ca`, identical to local.
+
+**The audit.** A third subagent audited `boru/registry.py`, `boru/router.py` and
+`boru/budgets.py` with 12 probe scripts (one made a real outbound POST to a
+**loopback sink only** — no external egress, no real credentials). **15 defects
+confirmed**, 13 properties verified clean.
+
+**The headline finding was CRITICAL and is fixed first.**
+
+* **D1 — the router's enforcement of `inference_scope` rested entirely on a
+  `ModelRecord.local` flag that any caller of `register()` could set.** The
+  audit reproduced a real outbound `POST /chat/completions` carrying the owner's
+  goal text and an `Authorization` header, under a `LOCAL_ONLY` policy, against
+  a loopback sink. `candidates(local_only=True)` filtered on the flag and nothing
+  cross-checked it against the provider's actual configuration.
+  **Fix:** `ModelRegistry` now holds a *trusted set of local provider names*
+  (`policy.LOCAL_PROVIDERS` by default, overridable by the owner).
+  `candidates(local_only=True)` consults that set and **never** the per-record
+  flag, and `register()` refuses to declare locality for a provider outside it.
+  Reachability caveat recorded honestly: the in-repo default registry was safe
+  by construction, so this was a defence-in-depth breach, not a live hole in the
+  shipped default path.
+
+**Fixed in severity order (13 more):**
+
+| # | Defect | Class | Fix |
+|---|--------|-------|-----|
+| D2 | `record()` overwrote instead of accumulating — five 99-token reports under a 100 ceiling were all accepted | ceiling bounds nothing | spend accumulates (tokens and cost) |
+| D3 | `release()` discarded the recorded spend, so a blown ceiling could be released and re-reserved at a clean one | monotonicity unwindable | cumulative spend survives release, re-checked on reserve |
+| D5 | negative cost accepted as a credit; `10**308` ceiling validated clean; `10**400` crashed with bare `OverflowError` | unbounded + fail-open crash | bounded above *and* below, compared before float conversion |
+| D6 | `BudgetLedger(ceiling=None)` survived construction, then `AttributeError` on first reserve | untyped crash | refused at construction; per-call `None` still means "use the ledger's own" |
+| D7 | non-mapping usage, `None`-valued key, unknown key — untyped `TypeError` or silently dropped | untyped crash | typed `PolicyViolation`, matching `ChatReply` |
+| D8 | `CooldownTracker` map unbounded, keys unvalidated, `active()` sorted everything | unbounded growth | bounded + pruned, keys validated |
+| D9 | `register()` silently destroyed provenance/locality/tier on overwrite | provenance loss | no source demotion, no local→non-local |
+| D10 | `upsert_from_discovery` inferred locality from the provider **name** — contradicting its own docstring and the test named for it | documented rule contradicted | discovered models are non-local unless the provider is trusted |
+| D11 | discovery and `mark_tested` resurrected a revoked (`down`) model | revocation reversible | revocation sticks |
+| D12 | bytes ids, 100 000-char ids, mixed str/bytes registry crashing every later sort | unbounded + untyped crash | bounded, typed |
+| D13 | unhashable tag elements → untyped `TypeError`; `None` element silently filtered every candidate | untyped crash | bounded tag sequences |
+| D14 | unbounded `required_context`; unknown `complexity` silently fell through to BALANCED | silent default | bounded and typed |
+
+**Recorded, not fixed — stated plainly:**
+
+* **D4 is not a defect.** An empty usage mapping is what a `ChatReply` that
+  records no usage keys legitimately produces. Refusing it would have broken the
+  shipped path, so the refusal was **reverted** and the probe recorded as a
+  clean result rather than counted as a fix.
+* **D15** (cooled candidates re-admitted when *all* are cooled) is a
+  cooldown-enforcement gap that cannot widen any policy axis — the fallback set
+  is still a subset of the permitted candidates — so it is left recorded, not
+  "fixed", because "fixing" it would change documented routing behaviour without
+  authority.
+
+**Two existing tests updated rather than weakened:** locality declared for an
+arbitrary provider name used to be *accepted* and is now refused, and
+`mark_tested` after revocation used to un-revoke and no longer can. Both
+previous assertions described exactly the behaviours fixed above; the module's
+own docstring states the opposite rule in each case, and the second is named
+`test_locality_is_never_inferred_from_name`.
+
+**F20 caught it again.** Run `46189669816` failed because the package pinned
+`6a40c7d` while six files had moved on. Re-pinned to `1712b42…` with the
+915-test count; run `46189894576` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **915 tests OK** (908 + 7);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Background loop still running (`/tmp/opencode/boru-autoloop.log`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
