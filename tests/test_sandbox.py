@@ -102,6 +102,34 @@ class SandboxBrokerTests(unittest.TestCase):
         rows = [(row["reason"], row["detail_kind"]) for row in self.ledger.recent(8)]
         self.assertIn(("operation_not_granted", "list_dir_alias"), rows)
 
+    def test_future_dated_grant_is_not_usable_early(self):
+        # The lower bound of the window matters as much as the upper one:
+        # without it a grant issued for later is authorised immediately, so the
+        # grant is not the explicitly scoped, time-limited authorization it
+        # claims to be.
+        now = time.time()
+        early = grant(issued_at=now + 3600, expires_at=now + 3600 + 60)
+        self.assertEqual((False, "grant_not_yet_valid"),
+                         self.broker.authorize(early, operation="read_file_alias",
+                                               alias="files/one", worker_scope="sandbox-a",
+                                               now=now, sandbox_available=True))
+
+    def test_use_inside_the_window_is_allowed(self):
+        stamp = time.time()
+        # the fixture's own default grant is already inside its window
+        self.assertEqual((True, ""),
+                         self.broker.authorize(grant(), operation="read_file_alias",
+                                               alias="demo", worker_scope="sandbox-a",
+                                               sandbox_available=True))
+
+    def test_expiry_and_validity_are_both_bounded(self):
+        now = time.time()
+        self.assertEqual((False, "grant_expired"),
+                         self.broker.authorize(grant(issued_at=now - 300, expires_at=now - 60),
+                                               operation="read_file_alias", alias="demo",
+                                               worker_scope="sandbox-a", now=now,
+                                               sandbox_available=True))
+
     def test_bad_policy_revision_rejected(self):
         with self.assertRaises(PolicyViolation):
             SandboxBroker(worker_scopes=("sandbox-a",), ledger=self.ledger, policy_revision=2)

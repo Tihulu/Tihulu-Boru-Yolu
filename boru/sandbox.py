@@ -137,6 +137,12 @@ class SandboxBroker:
         if stamp >= grant.expires_at:
             self._record(grant, "grant_expired", operation)
             return False, "grant_expired"
+        if stamp < grant.issued_at:
+            # The *lower* bound matters as much as the upper one: without it a
+            # future-dated grant is usable immediately, so the grant is not the
+            # time-limited, explicitly scoped authorization it claims to be.
+            self._record(grant, "grant_not_yet_valid", operation)
+            return False, "grant_not_yet_valid"
         if operation not in grant.operation_types:
             self._record(grant, "operation_not_granted", operation)
             return False, "operation_not_granted"
