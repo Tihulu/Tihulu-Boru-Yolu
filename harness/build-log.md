@@ -2582,3 +2582,22 @@ registration, Gate 3's live half, Gate 4's M02/M06–M08/M10–M12 rows, Gate 5
 licensing — needs the owner's credentials, a real host, or a legal decision, and
 is not convertible by code or CI. Each remaining row already has an exact command
 printed by the acceptance matrix.
+
+---
+
+### 2026-11-28 — Acceptance-honesty head pushed and CI green (head `cb2b891`, run `46176179990`)
+
+- **Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+  `265cbd6..cb2b891`. Re-verified from the coordinator side with `git ls-remote` →
+  remote head `cb2b891d0ab94bd20cfe9d098123818f4a082bf6`, identical to local.
+- **CI verified:** run `46176179990` on head `cb2b891` concluded **success**
+  (`validate`, 1m41s), re-read directly from `gh run view`.
+- **Code head under review:** `1ec3e40be15e03be1226aacfc3899316774237f9`;
+  `cb2b891` is its documents-only re-pin family (`docs/REVIEW_PACKAGE.md`,
+  `harness/build-log.md`).
+- **Local verification:** `unittest discover -s tests` **879 tests OK**;
+  `scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean;
+  `python3 scripts/acceptance_matrix.py` → `5 PASS offline (this workspace only),
+  7 HOLD (owner run required); image acceptances recorded: 0`.
+- **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+  released; no HOLD gate touched.
