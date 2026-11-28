@@ -3140,3 +3140,56 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — State machine verified and the terminal set corrected, CI green (head `7145d75`, run `46199839971`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`9dae9f3..11f5824..7145d75`. Remote head re-verified with `git ls-remote` →
+`7145d75707e0bf39c78e2543d11e9ad3c8efcc80`, identical to local.
+
+**The finding of this round.** `boru/state.py` carried an unused
+`TERMINAL_STATES` whose *name* overstated its own transition table: it contained
+`FAILED`, which has exactly one outgoing edge back to `CLASSIFIED`. That edge is
+intentional — a failed task is re-planned with the **same** envelope, so the same
+four policy axes, the same budgets and the same grants — but a caller reading
+"terminal" as "no outgoing transitions" would have been wrong in the one case
+that matters most.
+
+`TERMINAL_STATES` now says what it means ("no *new* work is dispatched from
+here"), and a new `FINAL_STATES` names the states that genuinely have no exit at
+all (`DONE`, `CANCELLED`). This is a clarity fix, not a behaviour change, and it
+is recorded as such rather than counted as a security defect.
+
+**Verified clean in the same probe round — no defect found:**
+* the whole transition table: every legal edge confirmed by exhaustive sweep,
+  no final state reachable from any state, and nine hostile state names refused
+  rather than silently coerced;
+* the receipt verifier: a valid receipt verifies, and eleven forgeries or
+  extensions are refused — tampered task, operation, alias, worker, grant or
+  nonce; an extended expiry; an earlier `issued_at`; wider fields; a deny
+  decision; a wrong authentication tag — plus expiry, fields beyond the receipt,
+  a missing tag and a wrong policy revision. The resource is named only by an
+  opaque token (`^r-[0-9a-f]{16}$`), so no path can ever ride in a receipt.
+
+**Cumulative audit position at this point.** Seven adversarial rounds have now
+run — four by sub-agents and three by my own probes — covering roughly thirty
+modules: `policy`, `types`, `scheduler`, `workers`, `store`, `executor`,
+`consent`, `privacy`, `broker`, `broker_service`, `audit`, `authorization`,
+`boundary`, `config`, `budgets`, `router`, `registry`, `queue`, `pipeline`,
+`state`, `i18n`, `providers/*`, `adapters/opencode`, `connectors/*`,
+`auth/*`, `connect`, `cli`, `dashboard`, `doctor` and the four `harness/*`
+modules. **41 real defects found and fixed**; the last three rounds have each
+found one small defect and verified five or six modules clean, which is the
+expected shape once the obvious holes are closed.
+
+**F20 caught it again.** Run `46199672642` failed on the pin; re-pinned to
+`11f5824…`; run `46199839971` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **934 tests OK**;
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
