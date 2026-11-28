@@ -3080,3 +3080,63 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Workflow inputs bounded and six more modules verified clean, CI green (head `0fbfe41`, run `46199300355`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`6c1ab8c..c882126..0fbfe41`. Remote head re-verified with `git ls-remote` →
+`0fbfe41be373fbf02a62eecd2b9b7e951adc74a3`, identical to local.
+
+**The finding of this round.** `boru/connectors/workflows.py`
+`validate_dispatch_inputs` accepted `inf`, `nan` and an unbounded int as a
+`number` input, because the type check looked at the Python type and nothing
+else. The bound is now compared *before* any float conversion — an int that large
+raises a bare `OverflowError` out of `math.isfinite`, which is the same fail-open
+crash this codebase has now hit **four separate times**: `types._payload_error`
+(review round 3), `budgets.Budget.validate` (round 4), `registry`/`router`
+(round 4) and now here. Each instance was a validation gate that failed open into
+an unhandled exception instead of a typed denial.
+
+**Verified clean in the same probe round — no defect found in any of them:**
+* `boru/connectors/workflows.py` parsing: a well-formed endpoint response parses
+  and carries ids, paths and the dispatch flag; the list is bounded to 64; seven
+  malformed response shapes are refused rather than silently emptied; and six
+  hostile dispatch-input shapes (oversized value, non-mapping, list, nested
+  object, 200 inputs, non-string key) are all refused.
+* `boru/auth/pkce.py`: a 43+-character verifier, a url-safe challenge, distinct
+  pairs, bounded states and nonces, and constant-time comparison that agrees and
+  disagrees correctly.
+* `boru/providers/jan.py`: six non-loopback host spellings (`evil.example.com`,
+  `8.8.8.8`, `0.0.0.0`, `github.com`, `localhost`, `127.0.0.1.evil.com`) are all
+  refused while a numeric loopback is accepted, and a missing credential fails
+  with a typed `ProviderFailure` rather than a value the core treats as
+  authoritative.
+* `boru/broker_service.py` `ask()`: six unauthenticated request shapes are
+  denied, a valid request returns a receipt and an expiry, the reply never
+  carries the worker secret or an absolute path, and four hostile request bodies
+  are denied.
+* `boru/connectors/base.py` `Grant`: twenty hostile field shapes are refused, an
+  expired grant denies with `grant_expired`, a future-issued one denies with
+  `grant_not_yet_valid` (the N09 lower bound), and a live grant still permits.
+* `boru/i18n.py`: the language set is bounded and known (`de`, `en`, `tr`), every
+  entry carries every language, eleven unsupported language spellings all fall
+  back to English, every label is bounded, string-valued and markup-free, and
+  `summary_labels` falls back on a hostile argument.
+
+**A process note, recorded because it is the lesson of the round.** The first
+attempt to commit this fix found a clean tree: the patch had been applied and
+verified locally, then silently lost before it was committed. The lesson is the
+one the harness already states — a verified change that is not committed is not a
+change. The fix was re-applied from the reproducer and committed immediately.
+
+**F20 caught it again.** Run `46199142043` failed on the pin; re-pinned to
+`c882126…`; run `46199300355` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **934 tests OK**;
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
