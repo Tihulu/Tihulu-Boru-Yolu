@@ -23,6 +23,13 @@ BOUNDARIES: Tuple[str, ...] = ("model_inference", "repository_api", "local_worke
 DATA_CLASSES: Tuple[str, ...] = ("none", "L0", "L1", "L2")
 _RANK = {value: index for index, value in enumerate(DATA_CLASSES)}
 RECIPIENTS: Tuple[str, ...] = ("local", "cloud", "repository", "worker")
+#: Every identifier the guard holds is bounded the same way, so a declaration
+#: cannot park a million-character grant reference in memory.
+MAX_REFERENCE_CHARS = 128
+#: The registry is bounded like every other map in Boru Core (the nonce store,
+#: the audit ledger, the task store, the task queue): an owner declares the
+#: directions a task may use, not an unbounded set of them.
+MAX_DECLARATIONS = 1024
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,9 @@ class Classification:
             errors.append("unknown data class")
         if self.data_class != "none" and not self.grant_ref:
             errors.append("a data-carrying classification needs a grant reference")
+        if self.grant_ref is not None:
+            if not isinstance(self.grant_ref, str) or len(self.grant_ref) > MAX_REFERENCE_CHARS:
+                errors.append("grant_ref must be a bounded string")
         if self.data_class == "L2" and self.recipient != "cloud":
             errors.append("L2 disclosure is only defined for a cloud recipient")
         return errors
@@ -64,6 +74,12 @@ class CrossBoundaryGuard:
         key = (task_id, classification.recipient, classification.boundary)
         if key in self._declared:
             raise PolicyViolation("classification already declared for this direction")
+        # The registry is bounded: 100,000 declared directions used to be
+        # accepted without a murmur, which is unbounded memory growth in the
+        # one module whose own docstring calls itself fail-closed (finding B1).
+        if len(self._declared) >= MAX_DECLARATIONS:
+            raise PolicyViolation("classification registry is full ({} directions)".format(
+                MAX_DECLARATIONS))
         self._declared[key] = classification
 
     def check(self, task_id: str, *, recipient: str, boundary: str,

@@ -13,7 +13,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
-from .boundary import BOUNDARIES, DATA_CLASSES, RECIPIENTS, Classification
+from .boundary import (BOUNDARIES, DATA_CLASSES, MAX_REFERENCE_CHARS, RECIPIENTS,
+                             Classification)
 from .errors import ConfigurationError
 from .policy import Policy
 from .resources import DEFAULT_MODE, ResourceMode, ResourceProfile, profile_for
@@ -24,6 +25,13 @@ MAX_RECORDS = 1024
 #: Boru Core never accepts unbounded work, including from its own configuration.
 MAX_PROVIDERS = 32
 MAX_CLASSIFICATIONS = 64
+#: A URL an owner would actually write, not a megabyte of padding.  Every other
+#: identifier in this module is bounded; an endpoint was the exception.
+MAX_ENDPOINT_CHARS = 2048
+#: A provider names the models it may serve; the allowlist is small and bounded
+#: for the same reason every other list here is.
+MAX_LOCAL_MODELS = 64
+MAX_MODEL_ID_CHARS = 128
 REQUEST_TIMEOUT = 30.0
 MAX_OUTPUT_TOKENS = 256
 
@@ -78,6 +86,10 @@ class ProviderConfig:
         errors: List[str] = []
         if self.kind not in ("mock", "jan", "cloud"):
             errors.append("unknown provider kind")
+        if self.endpoint is not None and (not isinstance(self.endpoint, str)
+                                          or len(self.endpoint) > MAX_ENDPOINT_CHARS):
+            errors.append("endpoint must be a string of at most " + str(MAX_ENDPOINT_CHARS)
+                          + " characters")
         if self.kind == "cloud":
             if not isinstance(self.endpoint, str) or not self.endpoint.strip():
                 errors.append("cloud provider requires an explicit https endpoint")
@@ -96,6 +108,11 @@ class ProviderConfig:
             not isinstance(self.api_key_env, str) or not self.api_key_env.strip() or len(self.api_key_env) > 64
         ):
             errors.append("api_key_env must be a bounded environment variable name")
+        if not isinstance(self.local_model_ids, (list, tuple)) \
+                or len(self.local_model_ids) > MAX_LOCAL_MODELS \
+                or any(not isinstance(m, str) or not m.strip() or len(m) > MAX_MODEL_ID_CHARS
+                       for m in self.local_model_ids):
+            errors.append("local_model_ids must be a bounded list of bounded model ids")
         if self.kind == "jan":
             if not isinstance(self.endpoint, str) or not self.endpoint.strip():
                 errors.append("Jan provider requires an explicit endpoint")
@@ -140,6 +157,8 @@ class ClassificationSpec:
             errors.append("unknown data class")
         if self.data_class != "none" and not isinstance(self.grant_ref, str):
             errors.append("a data-carrying classification needs a grant reference")
+        if self.grant_ref is not None and len(self.grant_ref) > MAX_REFERENCE_CHARS:
+            errors.append("grant_ref must be a bounded string")
         if self.data_class == "L2" and self.recipient != "cloud":
             errors.append("L2 disclosure is only defined for a cloud recipient")
         if self.task_id is not None and (not isinstance(self.task_id, str) or not self.task_id.strip()

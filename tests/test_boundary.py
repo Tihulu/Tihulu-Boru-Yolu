@@ -1,7 +1,8 @@
 """Cross-boundary tracer tests: unclassified outbound requests are refused."""
 import unittest
 
-from boru.boundary import BOUNDARIES, DATA_CLASSES, RECIPIENTS, Classification, CrossBoundaryGuard
+from boru.boundary import (BOUNDARIES, DATA_CLASSES, MAX_DECLARATIONS, RECIPIENTS,
+                             Classification, CrossBoundaryGuard)
 from boru.config import (
     MAX_CLASSIFICATIONS,
     MAX_PROVIDERS,
@@ -177,6 +178,40 @@ class ConfigurationBoundTests(unittest.TestCase):
                       for _ in range(MAX_CLASSIFICATIONS + 1))
         self.assertTrue(CoreConfig(providers=(ProviderConfig(kind="mock"),),
                                    classifications=specs).validate())
+
+
+class CrossBoundaryBoundRegressions(unittest.TestCase):
+    """The two unbounded fields the guard used to accept (findings B1, B2)."""
+
+    def _declaration(self, **overrides):
+        base = dict(boundary="model_inference", recipient="cloud", data_class="L2", grant_ref="g")
+        base.update(overrides)
+        return Classification(**base)
+
+    def test_an_unbounded_grant_reference_is_refused(self):
+        # A million-character grant_ref was accepted and held in memory; the
+        # guard that checks it refuses with malformed_request, so the direction
+        # was unusable, but the memory was still parked (finding B2).
+        for over in (129, 200, 1000, 10 ** 6):
+            with self.assertRaises(PolicyViolation, msg=str(over)):
+                CrossBoundaryGuard().declare("t1", self._declaration(grant_ref="g" * over))
+
+    def test_a_bounded_grant_reference_is_accepted(self):
+        guard = CrossBoundaryGuard()
+        guard.declare("t1", self._declaration(grant_ref="g" * 128))
+        self.assertEqual((True, ""),
+                         guard.check("t1", recipient="cloud", boundary="model_inference",
+                                     data_class="L2", grant_ref="g" * 128))
+
+    def test_the_registry_is_bounded(self):
+        # 100,000 declared directions used to be accepted without a murmur, in
+        # the one module whose docstring calls itself fail-closed (finding B1).
+        guard = CrossBoundaryGuard()
+        for index in range(MAX_DECLARATIONS):
+            guard.declare("t{}".format(index), self._declaration())
+        with self.assertRaises(PolicyViolation):
+            guard.declare("one-too-many", self._declaration())
+        self.assertEqual(MAX_DECLARATIONS, len(guard._declared))
 
 
 if __name__ == "__main__":
