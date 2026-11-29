@@ -125,6 +125,122 @@ class ConfigFileTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 
+class LoginCommandTests(unittest.TestCase):
+    """The login surface: catalogue, entry, storage and revocation, via the CLI."""
+
+    def build(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.chmod(root, 0o700)
+        return root
+
+    def run_cli(self, *argv):
+        import io
+        import contextlib
+
+        from boru.cli import main
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = main(["login"] + list(argv))
+        return code, buffer.getvalue()
+
+    def test_list_prints_the_whole_catalogue_and_no_secret(self):
+        code, out = self.run_cli("--list")
+        self.assertEqual(0, code)
+        payload = json.loads(out)
+        self.assertEqual(14, len(payload["providers"]))
+        self.assertIn("no browser session", payload["note"])
+        for provider in payload["providers"]:
+            self.assertNotIn("sk-", str(provider))
+
+    def test_token_env_writes_nothing_and_names_the_variable(self):
+        root = self.build()
+        code, out = self.run_cli("--provider", "openai", "--token-env",
+                                 "OPENAI_API_KEY", "--state-dir", root)
+        self.assertEqual(0, code)
+        payload = json.loads(out)
+        self.assertEqual("OPENAI_API_KEY", payload["token_env"])
+        self.assertEqual("environment variable name only", payload["credential"])
+        # the config names the *variable*, never a value
+        self.assertEqual({"api_key_env": "OPENAI_API_KEY"},
+                         {k: v for k, v in payload["config"].items()
+                          if k == "api_key_env"})
+        self.assertNotIn("vault_handle", payload["config"])
+        # no vault directory was created by a registration that writes nothing
+        self.assertEqual([], os.listdir(root))
+
+    def test_store_in_vault_reads_without_echo_and_stores_owner_only(self):
+        import stat
+
+        root = self.build()
+        from boru import login as login_module
+
+        holder = {}
+
+        def getpass(_prompt):
+            return "sk-test-SECRET"
+
+        original = login_module.prompt_secret
+
+        def seam(provider, *, input_fn=None):
+            holder["called"] = True
+            return "sk-test-SECRET"
+
+        login_module.prompt_secret = seam
+        try:
+            code, out = self.run_cli("--provider", "deepseek", "--store-in-vault",
+                                     "--state-dir", root, "--account", "owner")
+        finally:
+            login_module.prompt_secret = original
+        self.assertEqual(0, code)
+        self.assertTrue(holder.get("called"))
+        payload = json.loads(out)
+        handle = payload["vault_handle"]
+        secret_file = os.path.join(payload["vault_dir"], "secrets", handle)
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(secret_file).st_mode))
+        self.assertNotIn("SECRET", out)
+
+    def test_status_and_revoke_never_carry_a_secret(self):
+        root = self.build()
+        from boru import login as login_module
+
+        login_module.prompt_secret = lambda provider, *, input_fn=None: "sk-test-SECRET"
+        code, out = self.run_cli("--provider", "deepseek", "--store-in-vault",
+                                 "--state-dir", root, "--account", "owner")
+        self.assertEqual(0, code)
+        handle = json.loads(out)["vault_handle"]
+        code, out = self.run_cli("--status", "--state-dir", root)
+        self.assertEqual(0, code)
+        self.assertNotIn("SECRET", out)
+        code, out = self.run_cli("--revoke", handle, "--state-dir", root)
+        self.assertEqual(0, code)
+        self.assertEqual("REVOKED", json.loads(out)["security_level"])
+
+    def test_a_choice_is_required_between_the_two_shapes(self):
+        root = self.build()
+        code, out = self.run_cli("--provider", "deepseek", "--state-dir", root)
+        self.assertEqual(2, code)
+        self.assertIn("choose how to register", json.loads(out)["detail"])
+
+    def test_both_shapes_at_once_is_refused(self):
+        root = self.build()
+        code, out = self.run_cli("--provider", "deepseek", "--token-env", "A",
+                                 "--store-in-vault", "--state-dir", root)
+        self.assertEqual(2, code)
+        self.assertIn("choose one", json.loads(out)["detail"])
+
+    def test_an_unknown_provider_is_refused(self):
+        code, out = self.run_cli("--provider", "nope", "--token-env", "A")
+        self.assertEqual(2, code)
+        self.assertIn("unknown provider", json.loads(out)["detail"])
+
+    def test_a_local_provider_takes_no_credential(self):
+        code, out = self.run_cli("--provider", "jan")
+        self.assertEqual(0, code)
+        self.assertTrue(json.loads(out)["local"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

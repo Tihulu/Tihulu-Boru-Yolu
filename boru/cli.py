@@ -137,6 +137,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_shorthands(disconnect)
     disconnect.add_argument("--vault-dir", required=True)
     disconnect.add_argument("--handle", required=True)
+    login = sub.add_parser("login",
+                           help="register a model provider credential (local only, no network)")
+    _add_common_shorthands(login)
+    login.add_argument("--provider", default=None,
+                       help="provider id from 'login --list' (omit to choose interactively)")
+    login.add_argument("--list", action="store_true",
+                       help="list the provider catalogue and stop (no credential read)")
+    login.add_argument("--status", action="store_true",
+                       help="list stored handles and their state, never a credential")
+    login.add_argument("--revoke", default=None, metavar="HANDLE",
+                       help="revoke one stored handle")
+    login.add_argument("--vault-dir", default=None,
+                       help="use an existing owner-only vault directory directly")
+    login.add_argument("--account", default=None,
+                       help="the account or key label the handle records (default: the provider id)")
+    login.add_argument("--token-env", default=None, metavar="NAME",
+                       help="record only the *name* of an environment variable holding the key; "
+                            "nothing is written and the secret never touches this host's disk")
+    login.add_argument("--store-in-vault", action="store_true",
+                       help="read the key on this terminal (never echoed) and store it in the "
+                            "owner-only vault")
+    login.add_argument("--emit-config", action="store_true",
+                       help="also print the ProviderConfig JSON for this registration")
+    login.add_argument("--expires-at", default=None, metavar="EPOCH",
+                       help="optional credential expiry as a Unix timestamp")
     harness = sub.add_parser("harness", help="optional read-only observability and the command deny floor")
     _add_common_shorthands(harness)
     harness.add_argument("action", choices=("view", "policy-check", "verify", "review"),
@@ -165,6 +190,130 @@ def _reason(exc: BaseException) -> str:
         if fragment in text:
             return fragment.strip()
     return type(exc).__name__
+
+
+def _login(args) -> int:
+    """Register, list, inspect or revoke a model-provider credential.
+
+    Local only: nothing here contacts a provider, and registration is never an
+    inference entitlement.  The default shape writes nothing at all - it records
+    the *name* of an environment variable the owner exports themselves, which is
+    the shape ``CloudProvider`` already speaks and the one that keeps the secret
+    off every disk.  ``--store-in-vault`` is the explicit opt-in for a credential
+    that must outlive the shell, and it is read with ``getpass`` so it is never
+    echoed to the terminal or a log (Gate 2).
+    """
+    from . import login as login_module
+    from .errors import ConfigurationError
+
+    if args.list:
+        login_module.emit({"providers": login_module.catalogue(),
+                           "note": "every non-local provider uses its official "
+                                   "developer API key; no browser session, no "
+                                   "cookie or token scraping"})
+        return EXIT_OK
+    if args.status:
+        directory = args.vault_dir or login_module.vault_dir_for(args.state_dir)
+        login_module.emit({"handles": login_module.status(directory),
+                           "live_acceptance": "HOLD"})
+        return EXIT_OK
+    if args.revoke:
+        directory = args.vault_dir or login_module.vault_dir_for(args.state_dir)
+        try:
+            state = login_module.revoke(directory, args.revoke)
+        except ConfigurationError as exc:
+            return _login_fail(args, "configuration_error", str(exc))
+        # revoke hands back the registry record, which is not JSON-serialisable
+        # as-is: report the two fields the owner acts on.
+        level = getattr(state, "security_level", state)
+        login_module.emit({"handle": args.revoke, "security_level": level,
+                           "credential": "unlinked", "live_acceptance": "HOLD"})
+        return EXIT_OK
+
+    if args.provider is None:
+        # An interactive choice, so an owner who does not know the id can still
+        # register: the catalogue is printed and one id is read.
+        login_module.emit({"providers": login_module.catalogue(),
+                           "note": "re-run with --provider <id>"})
+        if not args.token_env and not args.store_in_vault:
+            return EXIT_OK
+
+    try:
+        provider = login_module.find(args.provider)
+    except ConfigurationError as exc:
+        return _login_fail(args, "configuration_error", str(exc))
+    # Only a registration that writes resolves the vault directory, so a
+    # `--token-env` registration - which writes nothing - leaves no directory.
+    directory = args.vault_dir or login_module.vault_dir_for(args.state_dir) \
+        if args.store_in_vault else None
+    account = args.account or provider.provider_id
+    expires_at = None
+    if args.expires_at is not None:
+        try:
+            expires_at = float(args.expires_at)
+        except (TypeError, ValueError):
+            return _login_fail(args, "configuration_error", "expires-at must be a Unix timestamp")
+    if args.token_env and args.store_in_vault:
+        return _login_fail(args, "configuration_error", "choose one of --token-env or --store-in-vault")
+    if provider.local:
+        login_module.emit({"provider": provider.provider_id, "local": True,
+                           "note": provider.describe()["note"],
+                           "config": login_module.config_snippet(
+                               provider.provider_id, env_name="JAN_API_KEY")})
+        return EXIT_OK
+
+    if args.token_env:
+        if not isinstance(args.token_env, str) or not args.token_env.strip() \
+                or len(args.token_env) > 64:
+            return _login_fail(args, "configuration_error", "token-env must be a bounded environment variable name")
+        # Nothing is written: this is the shape that keeps the secret off disk.
+        login_module.emit({"provider": provider.provider_id,
+                           "method": provider.method,
+                           "credential": "environment variable name only",
+                           "token_env": args.token_env.strip(),
+                           "export": "export {}='...'".format(args.token_env.strip()),
+                           "config": login_module.config_snippet(
+                               provider.provider_id, env_name=args.token_env.strip()),
+                           "live_acceptance": "HOLD",
+                           "note": "Boru never read, printed or stored the key itself"})
+        return EXIT_OK
+
+    if not args.store_in_vault:
+        return _login_fail(args, "configuration_error", "choose how to register: --token-env NAME (nothing written) or "
+                     "--store-in-vault (read on this terminal, stored owner-only)")
+    try:
+        secret = login_module.prompt_secret(provider)
+    except ConfigurationError as exc:
+        return _login_fail(args, "configuration_error", str(exc))
+    try:
+        handle = login_module.save(directory, provider.provider_id, account,
+                                   secret, expires_at=expires_at)
+        assert directory is not None
+    except ConfigurationError as exc:
+        return _login_fail(args, "configuration_error", str(exc))
+    # The secret is not reused after the store; nothing else holds it.
+    payload: Dict[str, Any] = {
+        "provider": provider.provider_id,
+        "method": provider.method,
+        "credential": "owner-only vault",
+        "vault_dir": directory,
+        "vault_handle": handle,
+        "config": login_module.config_snippet(provider.provider_id,
+                                              vault_handle=handle),
+        "live_acceptance": "HOLD",
+        "note": "the key was read without echo and is stored owner-only; "
+                "registration is not an inference entitlement",
+    }
+    if args.emit_config:
+        payload["config"] = dict(payload["config"], vault_dir=directory)
+    login_module.emit(payload)
+    return EXIT_OK
+
+
+def _login_fail(args, code: str, detail: str) -> int:
+    """One typed refusal for the login surface, in this CLI's own shape."""
+    _emit({"error": code, "detail": detail}, args.show_text)
+    return EXIT_ERROR
 
 
 def _run_demo(args) -> int:
@@ -424,6 +573,9 @@ def _harness(args) -> int:
     Core already holds and releases nothing; ``policy-check`` reports the
     fail-closed command floor without executing anything (ADR 0006).
     """
+    if args.action == "login":
+        return _login(args)
+
     if args.action == "policy-check":
         from .harness import shell_policy
         command = getattr(args, "command_string", None)
@@ -502,6 +654,7 @@ def _harness(args) -> int:
 
 _HANDLERS = {
     "demo": _run_demo,
+    "login": _login,
     "run": _run_task,
     "status": _status,
     "cancel": _cancel,

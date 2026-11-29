@@ -83,6 +83,10 @@ class ProviderConfig:
     tool_execution_disabled: bool = True
     allow_http: bool = False
     api_key_env: Optional[str] = None
+    #: The owner-only vault alternative: a directory and a handle, never a value.
+    #: Exactly one of ``api_key_env`` or this pair is set.
+    vault_dir: Optional[str] = None
+    vault_handle: Optional[str] = None
     #: Opt-in model listing through the provider API. Disabled by default
     #: because a local endpoint may also serve remote providers.
     allow_discovery: bool = False
@@ -125,6 +129,17 @@ class ProviderConfig:
             not isinstance(self.api_key_env, str) or not self.api_key_env.strip() or len(self.api_key_env) > 64
         ):
             errors.append("api_key_env must be a bounded environment variable name")
+        for name in ("vault_dir", "vault_handle"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()
+                                      or len(value) > 128):
+                errors.append(name + " must be a bounded non-empty string")
+        if (self.vault_dir is None) != (self.vault_handle is None):
+            errors.append("vault_dir and vault_handle are set together")
+        if self.api_key_env is not None and self.vault_dir is not None:
+            errors.append("name exactly one of api_key_env or vault_dir")
+        if self.vault_dir is not None and not os.path.isdir(self.vault_dir):
+            errors.append("vault_dir must be an existing directory")
         if not isinstance(self.local_model_ids, (list, tuple)) \
                 or len(self.local_model_ids) > MAX_LOCAL_MODELS \
                 or any(not isinstance(m, str) or not m.strip() or len(m) > MAX_MODEL_ID_CHARS
@@ -302,8 +317,11 @@ class CoreConfig:
         for entry in providers_raw:
             if not isinstance(entry, dict):
                 raise ConfigurationError("provider entries must be objects")
+            # The vault coordinates are a *reference* to the owner-only store,
+            # never a credential, so they are configuration (Gate 2).
             unknown_entry = sorted(set(entry) - {"kind", "endpoint", "local_model_ids",
                                                  "tool_execution_disabled", "allow_http", "api_key_env",
+                                                 "vault_dir", "vault_handle",
                                                  "allow_discovery", "model_response_is_path"})
             if unknown_entry:
                 raise ConfigurationError("unknown provider field")
@@ -369,7 +387,8 @@ class CoreConfig:
             "providers": [
                 {"kind": p.kind, "endpoint": p.endpoint, "local_model_ids": list(p.local_model_ids),
                  "tool_execution_disabled": p.tool_execution_disabled, "allow_http": p.allow_http,
-                 "api_key_env": p.api_key_env, "allow_discovery": p.allow_discovery,
+                 "api_key_env": p.api_key_env, "vault_dir": p.vault_dir,
+                 "vault_handle": p.vault_handle, "allow_discovery": p.allow_discovery,
                  "model_response_is_path": p.model_response_is_path}
                 for p in self.providers
             ],

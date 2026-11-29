@@ -192,6 +192,8 @@ class BoruCore:
                     entry.endpoint,
                     model_ids=entry.local_model_ids,
                     api_key_env=entry.api_key_env,
+                    vault_dir=entry.vault_dir,
+                    vault_handle=entry.vault_handle,
                     allow_http=entry.allow_http,
                 )
                 providers[name] = provider

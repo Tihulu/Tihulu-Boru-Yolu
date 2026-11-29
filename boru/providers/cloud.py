@@ -55,6 +55,8 @@ class CloudProvider(ChatProvider):
         *,
         model_ids: Sequence[str],
         api_key_env: Optional[str] = None,
+        vault_dir: Optional[str] = None,
+        vault_handle: Optional[str] = None,
         allow_http: bool = False,
     ) -> None:
         if not isinstance(provider_name, str) or not provider_name.strip() or len(provider_name) > 64:
@@ -91,7 +93,21 @@ class CloudProvider(ChatProvider):
             raise ValueError("duplicate model IDs in allowlist")
         if api_key_env is not None and (not isinstance(api_key_env, str) or not api_key_env.strip() or len(api_key_env) > 64):
             raise ValueError("api_key_env must be a bounded environment variable name")
+        # Exactly one credential source: an env-var *name*, or a handle in the
+        # owner-only vault.  Both is a misconfiguration, and neither is a
+        # provider that can only ever report ``configured`` (never authenticated
+        # on a guess).
+        if api_key_env is not None and vault_dir is not None:
+            raise ValueError("name exactly one of api_key_env or vault_dir")
+        for name, value in (("vault_dir", vault_dir), ("vault_handle", vault_handle)):
+            if value is not None and (not isinstance(value, str) or not value.strip()
+                                      or len(value) > 128):
+                raise ValueError(name + " must be a bounded non-empty string")
+        if (vault_dir is None) != (vault_handle is None):
+            raise ValueError("vault_dir and vault_handle are set together")
         self.api_key_env = api_key_env
+        self.vault_dir = vault_dir
+        self.vault_handle = vault_handle
 
     # -- identity vs inference ------------------------------------------------
     def connection_state(self) -> str:
@@ -106,12 +122,38 @@ class CloudProvider(ChatProvider):
         return "configured"
 
     def _api_key(self) -> Optional[str]:
-        if not self.api_key_env:
-            return None
-        value = os.environ.get(self.api_key_env)
-        if not value:
-            return None
-        return value.strip()
+        """The credential from exactly one declared source, or nothing at all.
+
+        The env-var name is preferred because it keeps the secret out of every
+        file; the vault is the sanctioned store for one that must outlive the
+        shell.  A vault read returns the secret for this request only - it is
+        never put on ``self``, never logged and never serialised.
+        """
+        if self.api_key_env:
+            value = os.environ.get(self.api_key_env)
+            if not value:
+                return None
+            return value.strip()
+        if self.vault_dir and self.vault_handle:
+            # Defence in depth: the handle registry is consulted *before* the
+            # secret is read, so a credential whose handle the owner revoked
+            # authenticates no more even if its file survived (audit round 3,
+            # D6, in the provider path).
+            try:
+                from ..auth.secrets import present as secret_present
+                from ..auth.tokens import TokenVault
+
+                if not secret_present(self.vault_dir, self.vault_handle):
+                    return None
+                record = TokenVault(self.vault_dir).get(self.vault_handle)
+                if record is None or record.security_level != "UNKNOWN":
+                    return None
+                from ..auth import secrets
+
+                return secrets.read(self.vault_dir, self.vault_handle)
+            except Exception:  # noqa: BLE001 - an unusable store is not a key
+                return None
+        return None
 
     def discover(self) -> Tuple[str, ...]:
         return self._allowlist
