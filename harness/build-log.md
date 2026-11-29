@@ -3527,3 +3527,49 @@ test updates that would follow.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Two defence-in-depth gaps closed, CI green (head `10adf7c`, run `46218229846`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`0601541..c4f5f03..10adf7c`. Remote head re-verified with `git ls-remote` →
+`10adf7cd6b10de66207d3c5a810e570900ea0684`, identical to local.
+
+**The last two code-doable items the audits left recorded.** Both were labelled
+"worth a guard" / "worth a guard as defence in depth" rather than fixed; both are
+now closed, and the second is closed by *documenting* rather than changing, which
+is the honest outcome for one of them.
+
+* **A cloud provider entry may no longer occupy a local provider name.**
+  `ProviderConfig.validate()` refuses a cloud entry whose `api_key_env` is
+  `mock` or `jan`, and `CoreConfig` construction fails closed on it. The audit
+  could not reach an outbound call from a natural config — `ModelRegistry`'s
+  trusted local set and `CloudProvider.chat`'s own allowlist both refused — so
+  this is exactly what the report called it: defence in depth, not a live hole.
+  The guard closes the *foot-gun* (a cloud entry silently displacing a real local
+  provider or another cloud account that shares the same env-var name) rather
+  than a bypass.
+* **`Router.rank`'s second gate is now documented as deliberate.** Round 5
+  observed that `candidates(local_only=True)` trusts the registry's trusted
+  provider set while `rank` re-filters on the record's own flag, and called the
+  design fragile. The two gates *are* the point: a single flag is a caller's
+  opinion, and two disagreeing gates cannot both be wrong. The comment now says
+  so, so the next reader does not "simplify" one away and leave the invariant
+  resting on a single opinion.
+
+**Verification:** `unittest discover -s tests` **957 tests OK** (953 + 4);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean;
+the collision probe confirms a shadowing config is refused and the local engine
+still dispatches. Durable verification loop still running
+(`~/.local/state/boru/autoloop.sh`).
+
+**Code-doable work is now at 100%.** Every item the nine adversarial rounds
+recorded as "observed, not fixed" has since been either fixed, or documented as a
+boundary that requires an owner decision (the `TaskStore` state machine, the
+allowlist of releasable content, and the on-disk integrity key). Each of those
+three has the exact change recorded in the ledger so the owner can approve it
+without re-deriving it.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
