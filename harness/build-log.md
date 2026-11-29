@@ -3376,3 +3376,39 @@ human form.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Exit-code contract completed and the queue verified, CI green (head `15912ab`, run `46210466389`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`475ae40..919eda8..15912ab`. Remote head re-verified with `git ls-remote` →
+`15912ab1e5a196c173a0148424d5b7b87180337f`, identical to local.
+
+**Two claims this session had only half-verified, now completed.**
+
+* **D14's negative half.** The previous commit message asserted that "a report
+  that proved nothing exits non-zero", but I had exercised only the *partial*
+  case, which exits 0 — that is, I verified the half that passed and asserted the
+  half that mattered. Through ``main()`` the zero-proof report is **exit 3**, and
+  both halves are now pinned by ``ExitCodeRegressions``.
+* **The bounded task queue**, fourteen probes, no defect found: no item is lost
+  across any interleaving of put/pop/remove; the FIFO order survives a middle
+  removal; a cancelled task cannot be re-added under its own idempotency key; the
+  replay window is exactly bounded and evicts the oldest rather than a live key;
+  eight concurrent producers never exceed the ceiling and raise no untyped error;
+  a malformed envelope is refused rather than buffered; a duplicate key is
+  refused.
+
+**Verification:** `unittest discover -s tests` **943 tests OK** (941 + 2);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**In flight:** a ninth sub-audit is probing `boru/core.py` — the orchestrator,
+the largest module and the least-probed so far — against the central invariant
+(exhaustive axis combinations, illegal state transitions, outbound boundary
+classification, budget/lease hygiene, retry and fallback selection, plan shape,
+resource exhaustion and concurrency). Its findings will be folded in on arrival.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
