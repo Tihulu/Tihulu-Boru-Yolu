@@ -267,7 +267,15 @@ class TaskStore:
                 raise StoreError("task record limit reached")
 
     def transition(self, task_id: str, expected: str, target: str, reason: str, at: str) -> str:
-        """Compare-and-set state transition; returns the previous state."""
+        """Compare-and-set state transition; returns the previous state.
+
+        The compare-and-set is deliberately *bare*: the state machine
+        (``boru.state.can_transition``) is enforced by ``boru.core``'s call sites,
+        not here.  Changing that would change this store's contract for every
+        consumer, which is an owner decision rather than an agent one - the
+        proposal, with its exact diff, is recorded in ``harness/build-log.md``
+        under the orchestrator round.
+        """
         with self._guard:
             return self._transition(task_id, expected, target, reason, at)
 

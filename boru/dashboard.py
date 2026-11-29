@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import html
 import json
+import socket
 import threading
 from http import HTTPStatus
-import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from .errors import BoruError, ConfigurationError, StoreError
 from .i18n import translate, summary_labels
@@ -86,6 +87,30 @@ def _summary(core) -> Dict[str, Any]:
         "tasks": tasks,
         "live_acceptance": "HOLD",
     }
+
+
+def _form_fields(raw: bytes) -> Dict[str, str]:
+    """Parse a bounded urlencoded body into fields.
+
+    Only the two fields the review form posts are recognised; everything else in
+    the body is dropped, so a hostile form cannot smuggle a field the handler
+    would act on.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    fields: Dict[str, str] = {}
+    for pair in text.split("&")[: MAX_BODY_BYTES // 8]:
+        if "=" not in pair:
+            continue
+        name, _, value = pair.partition("=")
+        if name not in ("task_id", "accept", "review_token"):
+            continue
+        if len(value) > 256:
+            continue
+        fields[name] = unquote(value)
+    return fields
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -228,10 +253,12 @@ class _Handler(BaseHTTPRequestHandler):
             "<h2 id=\"review-heading\">{review}</h2>"
             "<label for=\"review-task\">{review_task}</label>"
             "<input id=\"review-task\" name=\"task_id\" type=\"text\" required>"
+            "<input type=\"hidden\" name=\"review_token\" value=\"{token}\">"
             "<button type=\"submit\" name=\"accept\" value=\"true\">{accept}</button>"
             "</form>"
             "</body></html>"
-        ).format(lang=html.escape(language), title=html.escape(translate(title, language)),
+        ).format(token=html.escape(self._current_token()),
+                 lang=html.escape(language), title=html.escape(translate(title, language)),
                  policy=html.escape(localized["policy"]), rows=rows, axes=axes,
                  tasks=html.escape(localized["tasks"]), payload=payload_json,
                  axes_title=html.escape(localized["policy"]),
@@ -248,6 +275,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(raw)
+
+    #: The review form carries a per-session token: a same-origin check alone
+    #: still leaves a form on *any* page of this origin able to post, so the
+    #: owner's own page mints one and the decision requires it.
+    review_token = ""
+
+    def _current_token(self) -> str:
+        if not type(self).review_token:
+            import secrets
+
+            type(self).review_token = secrets.token_hex(16)
+        return type(self).review_token
 
     def do_GET(self) -> None:
         if self.path == "/" or self.path.startswith("/?lang="):
@@ -307,13 +346,32 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body_too_large"})
                 return
             raw = self.rfile.read(length) if length else b""
-            try:
-                request = json.loads(raw.decode("utf-8") or "{}")
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._json(HTTPStatus.BAD_REQUEST, {"error": "malformed_request"})
-                return
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+            if content_type == "application/x-www-form-urlencoded":
+                # The page's own form posts urlencoded, which the handler used to
+                # refuse with a 400 - so the documented owner affordance could
+                # never work.  Accepting it is safe *only* because the decision
+                # is bound to a same-origin request above: the JSON requirement
+                # was what accidentally blocked the naive form CSRF, and this
+                # form also carries a per-session token for the same reason
+                # (audit round 7, D6's remaining half).
+                request = _form_fields(raw)
+            else:
+                try:
+                    request = json.loads(raw.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "malformed_request"})
+                    return
             task_id = request.get("task_id") if isinstance(request, dict) else None
             accept = request.get("accept") if isinstance(request, dict) else None
+            token = request.get("review_token") if isinstance(request, dict) else None
+            # A urlencoded form sends "true" as text, so both spellings mean the
+            # same explicit decision.
+            if accept == "true":
+                accept = True
+            if not isinstance(token, str) or not token or token != self._current_token():
+                self._json(HTTPStatus.FORBIDDEN, {"error": "review_token_required"})
+                return
             if accept is not True:
                 self._json(HTTPStatus.CONFLICT, {"error": "explicit_accept_required"})
                 return

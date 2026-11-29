@@ -40,6 +40,15 @@ CAPABILITIES = ("text",)
 MAX_WARM_MODELS = 8
 
 #: Stable audit reasons. Provider text is never used as a reason category.
+#: A provider call runs on its own bounded worker so the *core* owns the
+#: deadline.  A timeout passed to a provider is a hint: a transport that ignores
+#: it blocks the dispatch thread forever, which denies service to every other
+#: task (audit round 5's open item).
+DEADLINE_GRACE_SECONDS = 0.25
+
+#: Returned when a provider never answered inside the core's own deadline.
+_TIMED_OUT = object()
+
 REASONS = {
     "CREATED": "submitted",
     "CLASSIFIED": "classified",
@@ -497,14 +506,21 @@ class BoruCore:
             if provider is None:
                 continue
             self.router.registry.mark_health(candidate.provider, candidate.model_id, "degraded", "provider_missing")
+            # The very messages that were classified are the ones sent, under a
+            # deadline the *core* owns rather than a hint the provider may ignore
+            # (audit round 5's open item).  The provider's own typed failures
+            # propagate from the worker thread, so the handlers below are the
+            # same ones they always were.
             try:
-                # The very messages that were classified are the ones sent.
-                reply = provider.chat(
-                    candidate.model_id,
-                    messages,
-                    max_tokens=self.config.max_output_tokens,
-                    timeout=self.config.request_timeout,
-                )
+                reply = self._call_with_deadline(provider, candidate, messages)
+                if reply is _TIMED_OUT:
+                    # The provider ignored its deadline: a late reply would arrive
+                    # on a thread that no longer owns this task, so it is dropped
+                    # rather than recorded against it.  It is raised as a
+                    # *provider* timeout so the existing handler applies the
+                    # cooldown, the retry and the hold.
+                    raise ProviderFailure("timeout",
+                                          "provider exceeded the configured deadline") from None
             except ProviderFailure as failure:
                 self.router.registry.mark_health(candidate.provider, candidate.model_id, "degraded", failure.category)
                 if failure.category in ("rate_limited", "timeout", "server_error"):
@@ -544,6 +560,40 @@ class BoruCore:
             if entry.kind == "mock" and provider_name == "mock":
                 return "mock"
         return "unknown"
+
+    def _call_with_deadline(self, provider, candidate, messages):
+        """Call a provider under a deadline the *core* owns.
+
+        A timeout passed to a provider is a hint: a transport that ignores it
+        blocks the dispatch thread forever, which denies service to every other
+        task.  The call therefore runs on a bounded worker, and a provider that
+        never answers is reported as a timeout rather than a hang (audit round
+        5's open item).
+        """
+        import threading
+
+        outcome = {}
+
+        def run():
+            try:
+                outcome["reply"] = provider.chat(
+                    candidate.model_id, messages,
+                    max_tokens=self.config.max_output_tokens,
+                    timeout=self.config.request_timeout,
+                )
+            except BaseException as exc:  # noqa: BLE001 - forwarded on this thread
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        remaining = self.config.request_timeout + DEADLINE_GRACE_SECONDS
+        worker.join(max(remaining, 0.0))
+        if worker.is_alive():
+            return _TIMED_OUT
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("reply")
+
 
     def _boundary_declared(self, envelope: TaskEnvelope, recipient: str,
                            data_class: str = "none") -> bool:

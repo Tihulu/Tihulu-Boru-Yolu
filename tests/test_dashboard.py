@@ -38,7 +38,13 @@ class DashboardTests(unittest.TestCase):
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read().decode("utf-8"))
 
-    def post(self, path, payload):
+    def post(self, path, payload, token=None):
+        # The review decision is bound to a per-session token minted by the
+        # page: fetch it, then post it (audit round 7, D6's remaining half).
+        if token is None:
+            token = self.page_token()
+        if token:
+            payload = dict(payload, review_token=token)
         data = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request("http://127.0.0.1:{}{}".format(self.port, path), data=data,
                                          method="POST", headers={"Content-Type": "application/json"})
@@ -47,6 +53,11 @@ class DashboardTests(unittest.TestCase):
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read().decode("utf-8"))
+
+    def page_token(self):
+        _status, _content_type, body = self.get_html("/")
+        match = re.search(r'name="review_token" value="([0-9a-f]+)"', body)
+        return match.group(1) if match else None
 
     def test_root_page_is_bounded_html(self):
         status, content_type, body = self.get_html("/")
