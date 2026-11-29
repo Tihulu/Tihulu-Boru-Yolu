@@ -3475,3 +3475,55 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Three recorded-as-unfixed items closed, CI green (head `dd37d4c`, run `46217648009`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`5616060..38ef38e..dd37d4c`. Remote head re-verified with `git ls-remote` →
+`dd37d4c7d517f4a44440532d9911f65d81df5fa7`, identical to local.
+
+**The round's premise.** The earlier audits recorded several items as "observed,
+not fixed". Three of them are genuinely code-doable, so they were done rather
+than deferred; one is genuinely not, and that boundary is now documented where a
+reader will find it rather than only in the ledger.
+
+**1. The dashboard's review form now works (audit round 7, D6's remaining half).**
+The handler required a JSON body, so the page's own urlencoded form always failed
+with 400 — the documented owner affordance could never be used. The round-7 note
+said accepting it naively would open the CSRF hole the JSON requirement happened
+to block. Both halves are now in place: the handler accepts a bounded urlencoded
+body (only `task_id`, `accept` and `review_token` are recognised, every other
+field dropped), **and** the decision is bound to a per-session token the page
+mints. Verified end to end — the owner's own form decides a task (200, `DONE`);
+a forged cross-site post with a foreign `Host` and `Origin` is 403 with the task
+still `REVIEW`; a same-origin post without the token is 403; a wrong token is 403.
+
+**2. The core owns the request deadline (audit round 5's open item).**
+`request_timeout` was only passed to the provider, so a provider that ignored it
+blocked the dispatch thread indefinitely — a denial of service on every other
+task. The call now runs on a bounded worker and a provider that never answers is
+reported as a *provider* timeout, so the existing cooldown, retry and hold all
+apply unchanged. Verified with a provider that sleeps 3600 s: no hang, the task
+is `HOLD` with `provider_unavailable`, and the healthy path in the same engine
+still reaches `REVIEW`.
+
+**3. `TaskStore.transition`'s state-machine boundary, documented in place.**
+I attempted to enforce `can_transition` at the storage layer. The existing tests
+deliberately use the bare compare-and-set (`CREATED -> QUEUED` directly, which
+the machine forbids), so the attempt was **reverted**: changing that changes the
+store's contract for every consumer, which under AGENTS.md is an owner decision
+rather than an agent one. The docstring now says so and points here, so the
+boundary is visible to the next reader instead of only to whoever read the audit
+report. The exact diff needed is the two lines removed by the revert — a
+`can_transition(expected, target)` guard raising `InvalidTransition` — plus the
+test updates that would follow.
+
+**Verification:** `unittest discover -s tests` **953 tests OK**;
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean;
+9/9 on the dashboard-form probe. Durable verification loop still running
+(`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
