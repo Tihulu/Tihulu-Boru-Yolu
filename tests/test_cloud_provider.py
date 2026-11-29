@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 
+from boru.config import CoreConfig
 from boru.providers.base import ChatMessage, ChatReply, ProviderFailure
 from boru.providers.cloud import CONNECTION_STATES, CloudProvider
 
@@ -173,6 +174,50 @@ class CloudParseSafetyTests(unittest.TestCase):
                     dict(timeout=0.0), dict(timeout=True)):
             with self.assertRaises(ProviderFailure):
                 self.provider.chat("m1", [ChatMessage("user", "hi")], **bad)
+
+
+class LocalNameOccupancyTests(unittest.TestCase):
+    """A cloud entry may not occupy a provider name the local providers own."""
+
+    def test_a_cloud_entry_may_not_be_named_after_a_local_provider(self):
+        from boru.config import ProviderConfig
+        from boru.errors import ConfigurationError
+
+        for name in ("mock", "jan"):
+            entry = ProviderConfig(kind="cloud", endpoint="https://ok.example/v1",
+                                   local_model_ids=("m",), api_key_env=name)
+            errors = entry.validate()
+            self.assertTrue(errors, name)
+            self.assertTrue(any("local provider name" in e for e in errors), errors)
+            with self.assertRaises(ConfigurationError, msg=name):
+                CoreConfig(providers=(entry,)).assert_valid()
+
+    def test_a_clean_cloud_name_is_still_accepted(self):
+        from boru.config import ProviderConfig
+
+        entry = ProviderConfig(kind="cloud", endpoint="https://ok.example/v1",
+                               local_model_ids=("m",), api_key_env="CLOUD")
+        self.assertEqual([], entry.validate())
+        self.assertEqual([], CoreConfig(providers=(entry,)).validate())
+
+    def test_the_local_engine_is_unaffected(self):
+        import shutil
+        import tempfile
+
+        from boru.config import CoreConfig, ProviderConfig
+        from boru.core import BoruCore
+        from boru.store import TaskStore
+        from boru.types import TaskEnvelope
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.chmod(root, 0o700)
+        engine = BoruCore(CoreConfig(providers=(ProviderConfig(kind="mock"),)),
+                          store=TaskStore(root))
+        self.addCleanup(engine.close)
+        engine.submit(TaskEnvelope(task_id="t", goal="g"))
+        self.assertEqual("REVIEW", engine.dispatch_next()["state"])
+        self.assertEqual("mock", engine._provider_kind("mock"))
 
 
 if __name__ == "__main__":

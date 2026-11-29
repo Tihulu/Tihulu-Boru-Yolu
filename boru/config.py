@@ -97,6 +97,16 @@ class ProviderConfig:
                                           or len(self.endpoint) > MAX_ENDPOINT_CHARS):
             errors.append("endpoint must be a string of at most " + str(MAX_ENDPOINT_CHARS)
                           + " characters")
+        # A cloud entry may not occupy a provider name the local providers own:
+        # the provider *name* is what the registry, the router and
+        # ``core._provider_kind`` all key on, so a cloud entry called "mock" or
+        # "jan" would shadow the real local provider object and confuse the
+        # LOCAL_ONLY gate (audit round 5's open item).
+        if self.kind == "cloud":
+            occupied = self.api_key_env or "cloud"
+            if occupied in ("mock", "jan"):
+                errors.append(occupied + " is a local provider name; a cloud entry "
+                              "may not occupy it")
         if self.kind == "cloud":
             if not isinstance(self.endpoint, str) or not self.endpoint.strip():
                 errors.append("cloud provider requires an explicit https endpoint")

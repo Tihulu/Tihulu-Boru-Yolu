@@ -128,6 +128,11 @@ def rank(
         if record.health == "down":
             excluded.append(((record.provider, record.model_id), "unhealthy"))
             continue
+        # Two independent gates, deliberately: ``candidates(local_only=True)``
+        # already removed every record whose provider is outside the registry's
+        # trusted local set, and this one re-checks the record's own flag.  A
+        # single flag is a caller's opinion; two disagreeing gates cannot both be
+        # wrong (audit round 5's open item).
         if local_only and not record.local:
             excluded.append(((record.provider, record.model_id), "not_local"))
             continue
