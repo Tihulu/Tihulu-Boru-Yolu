@@ -3321,3 +3321,58 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Definitive offline proof on the current head, CI green (head `d2bd76a`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`2c1b58f..d2bd76a` (documents only: the ledger entry for the numeric-gate
+round). Remote head re-verified with `git ls-remote` → identical.
+
+**The end-to-end offline chain, now proved on the current head rather than on a
+quick block.**
+
+`python3 scripts/evidence.py` (full, not `--quick`) on head `d2bd76a`:
+
+```
+commit:   d2bd76a71d0b0fa47e42bef5171dcf239981daaf
+python:   3.13.9
+platform: linux-x86_64
+checks:   {'static_manifest': 'PASS', 'unit_tests': ('PASS', 941),
+           'offline_demo': 'PASS'}
+install:  {'install': 'PASS', 'demo': 'PASS', 'uninstall': 'PASS'}
+live_acceptance: HOLD
+exit: 0
+```
+
+`python3 scripts/acceptance_matrix.py --run-install` on the same head:
+
+```
+M01 [PASS] install (exit 0, owner-only modes, named directories only)
+M03 [PASS] offline demo (REVIEW / evidence_class=simulated / live_acceptance HOLD)
+M04 [PASS] uninstall (only Boru-owned paths removed)
+M05 [PASS] full static evidence block (all mandatory checks PASS)
+M09 [PASS] bind posture (loopback, public bind refused, port released,
+            no thread survives stop)
+summary: 5 PASS offline (this workspace only), 7 HOLD (owner run required);
+         image acceptances recorded: 0
+```
+
+**Five rows now pass on their own evidence, and they pass on the *stricter*
+contracts this session installed.** M01 required both round-trip halves (D8), M03
+required all three parts of its own `expected` (D7), M05 required every mandatory
+check rather than only the suite (D8), and M09 re-derived its five documented
+bind conditions rather than restating the child's `ok` boolean (D9). Before this
+session those four rows passed on a single self-reported field each.
+
+**What is still HOLD, and why, stated plainly:** M02, M06-M08, M10-M12 need a
+real clean Pop!_OS 24.04 image, a live provider with owner credentials, a live
+OpenCode install in a disposable directory, and a partial-outage drill against a
+real cloud provider. Each row's exact command is printed by
+`scripts/acceptance_matrix.py`. **Image acceptances remain 0** — an offline proof
+is not a clean-image acceptance, and the report says so in both its JSON and its
+human form.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
