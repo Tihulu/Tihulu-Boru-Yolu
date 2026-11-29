@@ -1,4 +1,6 @@
 """Core orchestration tests: axes, dispatch, verification and cancellation."""
+import json
+import os
 import unittest
 
 from boru.config import CoreConfig, ProviderConfig
@@ -6,6 +8,7 @@ from boru.core import BoruCore
 from boru.errors import ContractError, PolicyViolation, StoreError
 from boru.policy import Policy
 from boru.registry import ModelRecord, ModelRegistry
+from boru.scheduler import AgentSpec
 from boru.store import TaskStore
 from boru.types import TaskEnvelope
 
@@ -334,6 +337,179 @@ class StateStoreIntegrationTests(RecordingProvider):
             reopened.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class OrchestratorAuditRegressions(unittest.TestCase):
+    """The nine orchestrator findings of the ninth adversarial audit."""
+
+    def build(self):
+        import shutil
+        import tempfile
+
+        from boru.config import CoreConfig, ProviderConfig
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        os.chmod(root, 0o700)
+        engine = BoruCore(CoreConfig(providers=(ProviderConfig(kind="mock"),)),
+                          store=TaskStore(root))
+        self.addCleanup(engine.close)
+        return engine
+
+    # -- D1: one bad envelope must not starve every other task ----------------
+    def test_a_preflight_refusal_holds_its_own_task_and_starves_no_other(self):
+        engine = self.build()
+        engine.submit(TaskEnvelope(task_id="big", goal="g", payload={"messages": [
+            {"role": "user", "content": "a" * 32768},
+            {"role": "assistant", "content": "b" * 32768}]}))
+        engine.submit(TaskEnvelope(task_id="ok", goal="hello"))
+        for _ in range(3):
+            engine.dispatch_next()          # never raises
+        self.assertEqual("HOLD", engine.status("big")["state"])
+        self.assertEqual("task_preflight_refused", engine.status("big")["reason"])
+        self.assertEqual("REVIEW", engine.status("ok")["state"])
+
+    # -- D2: a wildcard cloud direction covers only what it declares ----------
+    def test_a_wildcard_cloud_direction_covers_only_what_it_declares(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from boru.config import ClassificationSpec
+        from boru.policy import Policy
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                seen.append(self.rfile.read(length).decode("utf-8", "replace"))
+                body = json.dumps({"choices": [{"message": {"content": "ok"}}],
+                                   "usage": {"input_tokens": 1, "output_tokens": 1,
+                                             "total_tokens": 2},
+                                   "model": "rm"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        os.environ["PILOT_KEY"] = "k"
+        self.addCleanup(os.environ.pop, "PILOT_KEY", None)
+
+        import tempfile
+        import shutil
+
+        root = tempfile.mkdtemp()
+        os.chmod(root, 0o700)
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        engine = BoruCore(CoreConfig(
+            policy=Policy(inference_scope="CLOUD_ALLOWED"),
+            providers=(ProviderConfig(kind="cloud",
+                                      endpoint="http://127.0.0.1:%d/v1" % port,
+                                      local_model_ids=("rm",), allow_http=True,
+                                      api_key_env="PILOT_KEY"),),
+            classifications=(ClassificationSpec(boundary="model_inference",
+                                               recipient="cloud",
+                                               data_class="none"),)),
+            store=TaskStore(root))
+        self.addCleanup(engine.close)
+        engine.submit(TaskEnvelope(task_id="t1", goal="SENSITIVE goal text",
+                                   inference_scope="CLOUD_ALLOWED"))
+        summary = engine.dispatch_next()
+        self.assertFalse(any("SENSITIVE" in body for body in seen),
+                         "a payload reached a cloud recipient on a 'none' wildcard")
+        self.assertEqual("HOLD", summary["state"])
+        self.assertEqual("data_class_not_declared", summary["reason"])
+
+    # -- D4: cancel reports the durable state ---------------------------------
+    def test_cancel_reports_the_state_after_the_call(self):
+        engine = self.build()
+        engine.submit(TaskEnvelope(task_id="c1", goal="g"))
+        self.assertEqual("CANCELLED", engine.cancel("c1"))
+        self.assertEqual("CANCELLED", engine.status("c1")["state"])
+
+    def test_cancel_of_an_in_flight_task_reports_hold(self):
+        engine = self.build()
+        engine.submit(TaskEnvelope(task_id="c4", goal="g"))
+        engine.store.transition("c4", engine.status("c4")["state"], "RUNNING",
+                                "x", engine._clock())
+        self.assertEqual("HOLD", engine.cancel("c4"))
+        self.assertEqual("HOLD", engine.status("c4")["state"])
+
+    # -- D5: a plan of independent tasks does not stall -----------------------
+    def test_a_plan_of_independent_tasks_dispatches_every_one(self):
+        engine = self.build()
+        ids = engine.submit_plan([AgentSpec("a{}".format(i), "n{}".format(i))
+                                  for i in range(4)], "independent work")
+        ran = []
+        for _ in range(4):
+            result = engine.dispatch_ready()
+            if result is None:
+                break
+            ran.append(result["task_id"])
+        self.assertEqual(ids, ran)
+
+    # -- D7: a targeted dispatch is not limited to the 32-row window ----------
+    def test_a_targeted_dispatch_reaches_past_the_scan_window(self):
+        engine = self.build()
+        for index in range(40):
+            engine.submit(TaskEnvelope(task_id="w{}".format(index), goal="g"))
+        summary = engine.dispatch("w39")
+        self.assertIsNotNone(summary)
+        self.assertNotEqual("QUEUED", summary["state"])
+        self.assertNotEqual("QUEUED", engine.status("w39")["state"])
+
+    # -- D8: the public entry points type-check their argument ----------------
+    def test_a_non_envelope_argument_is_a_typed_refusal(self):
+        engine = self.build()
+        for bad in (None, "x", 5, [], {}):
+            with self.assertRaises(ContractError, msg=repr(bad)):
+                engine.submit(bad)
+        # submit_plan accepts a *sequence*, so an empty list is a valid (empty)
+        # plan; a bare non-sequence is refused.
+        for bad in (None, "x", 5, {}):
+            with self.assertRaises(ContractError, msg=repr(bad)):
+                engine.submit_plan(bad, "g")
+        self.assertEqual([], engine.submit_plan([], "g"))
+
+    # -- D9: a lost compare-and-set is reported, never raised -----------------
+    def test_a_lost_compare_and_set_is_reported_not_raised(self):
+        engine = self.build()
+        for index in range(12):
+            engine.submit(TaskEnvelope(task_id="t{}".format(index), goal="g"))
+        import collections
+        import threading
+
+        kinds = collections.Counter()
+
+        def worker(n):
+            for i in range(6):
+                task_id = "t{}".format((n * 6 + i) % 12)
+                for call in (lambda: engine.dispatch(task_id),
+                             lambda: engine.review(task_id, accept=True),
+                             lambda: engine.cancel(task_id),
+                             lambda: engine.status(task_id)):
+                    try:
+                        call()
+                    except Exception as exc:
+                        kinds[type(exc).__name__] += 1
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(10)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertNotIn("StoreError", kinds, kinds)
+        for task in ("t{}".format(i) for i in range(12)):
+            self.assertNotIn(engine.status(task)["state"], ("RUNNING", "VERIFYING"))
 
 
 if __name__ == "__main__":

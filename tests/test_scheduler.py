@@ -243,6 +243,49 @@ class SpecValidationRegressions(unittest.TestCase):
         self.assertEqual(["t"], scheduler.tasks())
 
 
+class EvictionInUseRegressions(unittest.TestCase):
+    """D6: eviction must never unload a model a live task is using."""
+
+    def build(self):
+        from boru.policy import Policy
+        from boru.resources import ResourceMode, ResourceProfile
+
+        return AgentScheduler(Policy(max_agents=4), max_large_local_models=2,
+                              profile=ResourceProfile.for_mode(ResourceMode.RESOURCE_OPTIMIZED))
+
+    def test_an_in_use_owner_is_never_evicted(self):
+        import time
+
+        scheduler = self.build()
+        scheduler.add(AgentSpec("warm", "warm-1", large_local_model=True))
+        scheduler.add(AgentSpec("other", "other-1", large_local_model=True))
+        scheduler.acquire(scheduler.spec("warm-1"))
+        scheduler.acquire(scheduler.spec("other-1"))
+        now = time.time() + 100000     # far future: both are idle
+        self.assertEqual(["other-1", "warm-1"], sorted(scheduler.idle_model_leases(now)))
+        self.assertEqual(["other-1"], scheduler.idle_model_leases(now, in_use={"warm-1"}))
+        self.assertEqual(["other-1"], scheduler.evict_idle(now, in_use={"warm-1"}))
+        self.assertTrue(scheduler.leases.holds("large_local_models", "warm-1"))
+        self.assertFalse(scheduler.leases.holds("large_local_models", "other-1"))
+
+    def test_ready_returns_dispatchable_tasks_only(self):
+        # D5: a task already in REVIEW has run; returning it made dispatch_ready
+        # run the first plan task and then report nothing dispatchable forever.
+        from boru.state import TaskState
+
+        scheduler = self.build()
+        for index in range(3):
+            scheduler.add(AgentSpec("a{}".format(index), "n{}".format(index)))
+        states = {"n0": TaskState.REVIEW, "n1": TaskState.QUEUED,
+                 "n2": TaskState.QUEUED}
+        self.assertEqual(["n1", "n2"], scheduler.ready(states))
+        self.assertEqual(["n0"], scheduler.blocked(states))
+        done = dict(states, n1=TaskState.DONE)
+        self.assertEqual(["n2"], scheduler.ready(done))
+        # n1 is DONE, so it is neither ready nor blocked: only n0 is.
+        self.assertEqual(["n0"], scheduler.blocked(done))
+
+
 if __name__ == "__main__":
     unittest.main()
 

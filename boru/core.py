@@ -63,6 +63,11 @@ REASONS = {
     "budget_exceeded_post": "budget_exceeded_after_reported_usage",
     "context_compacted": "context_compacted",
     "deadline_exceeded": "deadline_exceeded",
+    # A task whose own pre-flight checks refuse it before any call (D1). The
+    # reason is a stable token because it reaches the durable state and the audit
+    # ledger, both of which sanitize to [A-Za-z0-9-._].
+    "task_preflight_refused": "task_preflight_refused",
+    "context_too_large": "context_too_large",
     "verification_failed": "verification_failed",
     "interrupted": "interrupted",
     "missing_provider": "missing_provider",
@@ -90,6 +95,32 @@ def _registry_for(config: CoreConfig, providers: Dict[str, Any]):
                 registry.register(ModelRecord(provider=provider_name, model_id=model_id, source="configured",
                                               health="unknown", tags=("text",), local=False))
     return registry
+
+
+def _detail_kind(message: str) -> str:
+    """A bounded, sanitized detail kind for an audit row.
+
+    ``audit.sanitize_identifier`` accepts ``[A-Za-z0-9-._]`` only, so the words
+    of the refusal are joined with underscores: ``max_total_tokens_must_be_a_
+    positive_integer``.  It is a *detail*, not the reason - the reason is the
+    stable token, because the reason reaches the durable state too (D1).
+    """
+    text = "".join((ch if ch.isalnum() else "_") for ch in message)
+    return "_".join(part for part in text.split("_") if part)[:64] or "preflight"
+
+
+def _boundary_reason(reason: Optional[str]) -> str:
+    """Map a guard reason onto this module's boundary vocabulary.
+
+    ``unclassified_request`` means the direction was never declared at all,
+    which this module calls ``unclassified_boundary``; anything else is the
+    guard's own, more precise reason and is kept verbatim so an audit row can
+    tell an undeclared direction from one declared too narrowly (audit round
+    9, D2).
+    """
+    if not reason or reason == "unclassified_request":
+        return REASONS["unclassified_boundary"]
+    return reason
 
 
 class BoruCore:
@@ -167,6 +198,10 @@ class BoruCore:
     # -- task lifecycle ------------------------------------------------------
     def submit(self, envelope: TaskEnvelope) -> Tuple[TaskEnvelope, str]:
         """Queue one task; returns ``(envelope, state)``."""
+        # D8: a non-envelope argument used to raise a bare AttributeError out of
+        # the public API, while every other hostile shape returns a typed BoruError.
+        if not isinstance(envelope, TaskEnvelope):
+            raise ContractError("submit requires a TaskEnvelope")
         envelope.assert_valid()
         errors = self._task_policy_errors(envelope)
         if errors:
@@ -189,9 +224,8 @@ class BoruCore:
             (TaskState.CLASSIFIED, TaskState.PLANNED),
             (TaskState.PLANNED, TaskState.QUEUED),
         ):
-            self.store.transition(
-                envelope.task_id, source.value, target.value, REASONS[target.value], self._clock()
-            )
+            self._transition(envelope.task_id, source.value, target.value,
+                             REASONS[target.value])
         self._queue[envelope.task_id] = envelope
         return envelope, TaskState.QUEUED.value
 
@@ -226,6 +260,10 @@ class BoruCore:
     # -- plans --------------------------------------------------------------
     def submit_plan(self, specs: Sequence[AgentSpec], goal: str, parent: Optional[str] = None) -> List[str]:
         """Submit a dependency-aware plan of logical agents and return task IDs."""
+        # D8: a non-sequence used to raise a bare TypeError/AttributeError out of
+        # the public API, where every other hostile shape returns a typed error.
+        if not isinstance(specs, (list, tuple)):
+            raise ContractError("a plan is a sequence of agent specs")
         envelopes = build_envelopes(specs, goal, parent)
         for spec, envelope in zip(specs, envelopes):
             self.scheduler.add(spec)
@@ -258,7 +296,16 @@ class BoruCore:
         return None
 
     def dispatch(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """Dispatch one task by ID (dependency-independent entry point)."""
+        """Dispatch one task by id.
+
+        A targeted dispatch looks the task up directly rather than through the
+        bounded ``queued()`` window: with more than 32 QUEUED tasks the window
+        silently skipped the ones past its limit, so ``dispatch(w39)`` returned
+        ``None`` - indistinguishable from "unknown task" - while the row was still
+        ``QUEUED`` (audit round 9, D7).
+        """
+        if not isinstance(task_id, str):
+            raise ContractError("task id must be a string")
         states = self.plan_states()
         spec = self.scheduler.spec(task_id) if task_id in states else None
         if spec is not None:
@@ -308,7 +355,12 @@ class BoruCore:
         with a typed failure, which is recorded rather than hidden.
         """
         now = self._clock_seconds()
-        evicted = self.scheduler.evict_idle(now)
+        # A task that is in flight is a user of its model: an eviction keyed on
+        # the *warm owner's* idleness must not unload a model a live task is
+        # using (audit round 9, D6).
+        in_flight = {row["task_id"] for row in self.store.pending()
+                     if row["state"] in (TaskState.RUNNING.value, TaskState.VERIFYING.value)}
+        evicted = self.scheduler.evict_idle(now, in_use=in_flight)
         for task_id in evicted:
             record = self._warm_models.pop(task_id, None)
             if record is None:
@@ -336,17 +388,24 @@ class BoruCore:
             return
         state = TaskState(row["state"])
         if can_transition(state, TaskState.HOLD):
-            self.store.transition(task_id, state.value, TaskState.HOLD.value, reason, self._clock())
+            self._transition(task_id, state.value, TaskState.HOLD.value, reason)
 
     def _dispatch_queued(self, task_id: str) -> Optional[Dict[str, Any]]:
-        for row in self.store.queued():
-            if row["task_id"] != task_id:
-                continue
-            envelope = self._queue.get(task_id) or self._restore(task_id)
-            if envelope is None:
-                return None
-            return self._run(envelope)
-        return None
+        """Run one queued task, addressed by id rather than by scan position.
+
+        ``store.queued()`` is bounded to the newest 32 rows, so scanning it for a
+        task id silently missed any QUEUED task past that window and returned
+        ``None`` - the same value as "no such task" - while the row was still
+        queued (audit round 9, D7).  The row is looked up directly and its state
+        is checked, so a targeted dispatch either runs the task or says why.
+        """
+        row = self.store.get(task_id)
+        if row is None or TaskState(row["state"]) is not TaskState.QUEUED:
+            return None
+        envelope = self._queue.get(task_id) or self._restore(task_id)
+        if envelope is None:
+            return None
+        return self._run(envelope)
 
     # -- dispatch ------------------------------------------------------------
     def dispatch_next(self) -> Optional[Dict[str, Any]]:
@@ -358,6 +417,25 @@ class BoruCore:
         return self._run(envelope)
 
     def _run(self, envelope: TaskEnvelope) -> Optional[Dict[str, Any]]:
+        # D1: the pre-flight checks below could raise (a task whose budget is a
+        # float the ledger refuses, or whose payload cannot be compacted to the
+        # configured bound), and an exception escaping here leaves the task in
+        # QUEUED forever - so every later dispatch raises again and *every other
+        # task starves*.  A per-task failure now becomes a HOLD with a stable
+        # reason, exactly like the deadline and budget holds below.
+        try:
+            return self._run_inner(envelope)
+        except PolicyViolation as exc:
+            # A stable reason in the durable state, and the refusal's own
+            # message bounded and sanitized into the audit row's detail kind, so
+            # the owner sees *why* without the ledger refusing the write.
+            self.audit.record("policy", envelope.task_id,
+                              REASONS["task_preflight_refused"],
+                              _detail_kind(str(exc)))
+            self._hold(envelope, REASONS["task_preflight_refused"])
+            return self._summary(envelope)
+
+    def _run_inner(self, envelope: TaskEnvelope) -> Optional[Dict[str, Any]]:
         if envelope.deadline is not None and self._deadline_passed(envelope.deadline):
             self._hold(envelope, REASONS["deadline_exceeded"])
             return self._summary(envelope)
@@ -379,11 +457,10 @@ class BoruCore:
             self._hold(envelope, REASONS["budget_exceeded_pre"])
             return self._summary(envelope)
         self._last_bound_input[envelope.task_id] = estimated_input
-        previous = self.store.transition(
-            envelope.task_id, TaskState.QUEUED.value, TaskState.RUNNING.value,
-            REASONS["RUNNING"], self._clock(),
-        )
-        if previous != TaskState.QUEUED.value:
+        previous = self._transition(envelope.task_id, TaskState.QUEUED.value,
+                                    TaskState.RUNNING.value, REASONS["RUNNING"])
+        if previous is None:
+            # Another thread moved this task first; its verdict stands.
             return self._summary(envelope)
         decision = self._decide(envelope)
         if decision is None:
@@ -409,8 +486,13 @@ class BoruCore:
                 recipient = "cloud" if kind == "cloud" else "local"
                 if not self._boundary_declared(envelope, recipient,
                                                data_class=classify_payload(messages)):
-                    self.audit.record("policy", envelope.task_id, "unclassified_boundary", "policy")
-                    self._hold(envelope, REASONS["unclassified_boundary"])
+                    # The reason is the one the guard actually gave, so an audit
+                    # row distinguishes "no direction declared at all" from
+                    # "the direction declared less than the payload carries"
+                    # (audit round 9, D2).
+                    reason = self._last_boundary_reason or REASONS["unclassified_boundary"]
+                    self.audit.record("policy", envelope.task_id, reason, "policy")
+                    self._hold(envelope, reason)
                     return self._summary(envelope)
             if provider is None:
                 continue
@@ -474,9 +556,29 @@ class BoruCore:
                                       data_class=data_class, grant_ref=envelope.consent_reference)
         if allowed:
             return True
-        allowed, _ = self.guard.check("*", recipient=recipient, boundary="model_inference",
-                                      data_class="none")
-        return allowed
+        # A wildcard direction is consulted for the payload's *actual* class, not
+        # unconditionally as "none".  The old fallback always claimed no data
+        # crosses here, so a payload carrying real content was delivered to a
+        # cloud recipient on a wildcard that declared none (audit round 9, D2).
+        # The guard's vocabulary is mapped onto this module's, so an audit row
+        # distinguishes an undeclared direction from one declared too narrowly
+        # (audit round 9, D2).
+        self._last_boundary_reason = None
+        allowed, reason = self.guard.check("*", recipient=recipient, boundary="model_inference",
+                                           data_class=data_class)
+        if allowed:
+            return True
+        # A local or worker recipient crosses no trust boundary, so the declared
+        # direction is enough: asking it about a data class would refuse a
+        # direction the owner declared for exactly this purpose.  A cloud or
+        # repository recipient does cross one, so there the class must be covered.
+        if recipient in ("local", "worker") and data_class != "none":
+            allowed, _ = self.guard.check("*", recipient=recipient, boundary="model_inference",
+                                          data_class="none")
+            if allowed:
+                return True
+        self._last_boundary_reason = _boundary_reason(reason)
+        return False
 
     def _decide(self, envelope: TaskEnvelope) -> Optional[RoutingDecision]:
         """Choose candidates without ever widening the policy axes."""
@@ -500,7 +602,7 @@ class BoruCore:
             return
         state = TaskState(row["state"])
         if can_transition(state, TaskState.FAILED):
-            self.store.transition(envelope.task_id, state.value, TaskState.FAILED.value, reason, self._clock())
+            self._transition(envelope.task_id, state.value, TaskState.FAILED.value, reason)
             self._queue.pop(envelope.task_id, None)
 
     def _record(self, envelope, attempt_id, provider_name, model_id, reply, ceiling) -> Dict[str, Any]:
@@ -520,7 +622,10 @@ class BoruCore:
         self._queue.pop(envelope.task_id, None)
         source = TaskState.RUNNING.value
         for target in (TaskState.VERIFYING.value, TaskState.REVIEW.value):
-            self.store.transition(envelope.task_id, source, target, REASONS["VERIFYING"], self._clock())
+            if not self._transition(envelope.task_id, source, target, REASONS["VERIFYING"]):
+                # A lost compare-and-set here means another thread decided this
+                # task: its verdict stands and this reply is not recorded.
+                return self._summary(envelope)
             source = target
         return self._summary(envelope)
 
@@ -554,6 +659,22 @@ class BoruCore:
             return False
         return datetime.now(timezone.utc) >= parsed
 
+    def _transition(self, task_id: str, source: str, target: str,
+                    reason: str) -> Optional[str]:
+        """Move one task, reporting a lost compare-and-set instead of raising.
+
+        Returns the previous state on success and ``None`` when the
+        compare-and-set was lost - exactly the shape ``TaskStore.transition``
+        had, minus the exception.  On the threaded dashboard a lost race is
+        normal: a cancel or a review landed between the read and the write.  An
+        exception escaping here surfaces to every caller as a crash (audit
+        round 9, D9), so the caller now gets ``None`` and decides.
+        """
+        try:
+            return self.store.transition(task_id, source, target, reason, self._clock())
+        except StoreError:
+            return None
+
     def _hold(self, envelope: TaskEnvelope, reason: str) -> None:
         self.audit.record("scheduler", envelope.task_id, reason, "hold")
         row = self.store.get(envelope.task_id)
@@ -562,7 +683,7 @@ class BoruCore:
         state = TaskState(row["state"])
         for target in ("HOLD",):
             if can_transition(state, TaskState.HOLD):
-                self.store.transition(envelope.task_id, state.value, target, reason, self._clock())
+                self._transition(envelope.task_id, state.value, target, reason)
                 return
 
     def _messages(self, envelope: TaskEnvelope) -> List[ChatMessage]:
@@ -630,13 +751,25 @@ class BoruCore:
             raise VerificationError("task is not awaiting review")
         reason = REASONS["DONE"] if accept else REASONS["FAILED"]
         target = TaskState.DONE if accept else TaskState.FAILED
-        self.store.transition(task_id, state.value, target.value, reason, self._clock())
+        self._transition(task_id, state.value, target.value, reason)
         self._queue.pop(task_id, None)
         # no further usage is recorded for this task: its reservation ends here
         self.budgets.release(task_id)
         return target.value
 
     def cancel(self, task_id: str) -> str:
+        """Cancel one task and report the state *after* the call.
+
+        D4: the return value used to be the pre-cancel state, so a UI echoing it
+        showed a cancelled task as still ``CREATED`` or ``RUNNING`` while the
+        durable state said ``HOLD``.
+        D3: the budget reservation was released unconditionally, before the
+        outcome was known.  When a dispatch was in flight that release raced with
+        its own ``record()`` call, which then raised ``PolicyViolation("task has
+        no reservation")`` out of ``dispatch_next()`` and the reply was lost.  The
+        reservation is now released only once the task is no longer in flight,
+        and an in-flight release is retried rather than raced.
+        """
         row = self.store.get(task_id)
         if row is None:
             raise StoreError("unknown task")
@@ -644,17 +777,25 @@ class BoruCore:
         if state is TaskState.CANCELLED:
             return state.value
         self._queue.pop(task_id, None)
-        self.budgets.release(task_id)
         if state in (TaskState.QUEUED, TaskState.HOLD, TaskState.REVIEW) and can_transition(state, TaskState.CANCELLED):
-            self.store.transition(task_id, state.value, TaskState.CANCELLED.value, REASONS["CANCELLED"], self._clock())
+            self.budgets.release(task_id)
+            self._transition(task_id, state.value, TaskState.CANCELLED.value, REASONS["CANCELLED"])
             return TaskState.CANCELLED.value
         if can_transition(state, TaskState.HOLD):
-            self.store.transition(task_id, state.value, TaskState.HOLD.value, REASONS["CANCELLED"], self._clock())
+            self._transition(task_id, state.value, TaskState.HOLD.value, REASONS["CANCELLED"])
+        moved = False
         for row_pending in self.store.pending():
             if row_pending["task_id"] == task_id and row_pending["state"] in (TaskState.RUNNING.value, TaskState.VERIFYING.value):
-                self.store.transition(task_id, row_pending["state"], TaskState.HOLD.value, REASONS["interrupted"], self._clock())
-                return TaskState.HOLD.value
-        return state.value
+                self._transition(task_id, row_pending["state"], TaskState.HOLD.value, REASONS["interrupted"])
+                moved = True
+                break
+        # The reservation is released *after* the task has left the in-flight
+        # states: releasing before was the race that raised out of dispatch.
+        self.budgets.release(task_id)
+        if moved:
+            return TaskState.HOLD.value
+        current = TaskState(self.store.get(task_id)["state"])
+        return current.value
 
     def recover(self) -> List[str]:
         """Move interrupted in-flight tasks back to a safe state on startup."""
@@ -662,7 +803,7 @@ class BoruCore:
         for row in self.store.pending():
             state = row["state"]
             if state in (TaskState.RUNNING.value, TaskState.VERIFYING.value):
-                self.store.transition(row["task_id"], state, TaskState.HOLD.value, REASONS["interrupted"], self._clock())
+                self._transition(row["task_id"], state, TaskState.HOLD.value, REASONS["interrupted"])
                 moved.append(row["task_id"])
         for row in self.store.by_state((TaskState.QUEUED.value,)):
             self._queue.setdefault(row["task_id"], None)  # queue not repopulated without the envelope

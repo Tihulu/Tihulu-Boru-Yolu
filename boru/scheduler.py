@@ -176,17 +176,31 @@ class AgentScheduler:
         return [tid for tid in self._order if task_id in self._specs[tid].depends_on]
 
     def ready(self, states: Dict[str, TaskState]) -> List[str]:
-        """Return task IDs whose dependencies are all DONE, preserving plan order."""
+        """Return *dispatchable* task IDs whose dependencies are all DONE.
+
+        A task is dispatchable only when it is still ``QUEUED``: a task already
+        in ``REVIEW`` has run and is waiting for an owner decision, so returning
+        it here made ``dispatch_ready`` run the first plan task and then report
+        "nothing dispatchable" for the rest of the plan forever, while
+        ``blocked()`` said "nothing blocked" (audit round 9, D5).
+        """
         ready: List[str] = []
         for task_id in self._order:
-            if states.get(task_id) is TaskState.DONE:
+            state = states.get(task_id)
+            if state is TaskState.DONE or state is not TaskState.QUEUED:
                 continue
             if all(states.get(dep) is TaskState.DONE for dep in self._specs[task_id].depends_on):
                 ready.append(task_id)
         return ready
 
     def blocked(self, states: Dict[str, TaskState]) -> List[str]:
-        """Pending tasks whose dependencies are not yet DONE."""
+        """Every not-yet-DONE task that is not dispatchable right now.
+
+        That is a task whose dependencies are not all DONE, *or* one that has
+        already run and is awaiting an owner decision - both are "not
+        dispatchable", and saying so is what keeps ``blocked()`` from
+        contradicting ``ready()`` (audit round 9, D5).
+        """
         ready = set(self.ready(states))
         return [tid for tid in self._order if tid not in ready and states.get(tid) is not TaskState.DONE]
 
@@ -222,20 +236,37 @@ class AgentScheduler:
             self.release(task_id)
         self.leases.remote_calls = 0
 
-    def idle_model_leases(self, now: Optional[float] = None) -> List[str]:
-        """Owners whose held model lease sat idle past the profile threshold."""
+    def idle_model_leases(self, now: Optional[float] = None,
+                          in_use: Optional[Set[str]] = None) -> List[str]:
+        """Owners whose held model lease sat idle past the profile threshold.
+
+        ``in_use`` names owners a live task is using right now.  Eviction keys on
+        the *warm owner's* idleness, which says nothing about other users of the
+        same model, so a lease whose owner appears in ``in_use`` is left alone:
+        AGENTS.md lists "never unload models used by unrelated sessions" as a
+        repo invariant (audit round 9, D6).
+        """
         if not self.profile.evicts_idle():
             return []
         evictable = []
         for owner in self.leases.owners("large_local_models"):
+            if in_use and owner in in_use:
+                # A live task is using this model right now, whatever the warm
+                # owner's own idleness says.
+                continue
             idle = self.leases.idle_seconds("large_local_models", owner, now)
             if idle is not None and idle >= self.profile.idle_eviction_seconds:
                 evictable.append(owner)
         return evictable
 
-    def evict_idle(self, now: Optional[float] = None) -> List[str]:
-        """Release Boru-owned model leases that went idle past the threshold."""
-        evicted = self.idle_model_leases(now)
+    def evict_idle(self, now: Optional[float] = None,
+                   in_use: Optional[Set[str]] = None) -> List[str]:
+        """Release Boru-owned model leases that went idle past the threshold.
+
+        ``in_use`` names owners a live task is using, so eviction never unloads a
+        model out from under one (audit round 9, D6).
+        """
+        evicted = self.idle_model_leases(now, in_use)
         for owner in evicted:
             self.leases.release("large_local_models", owner)
         return evicted
