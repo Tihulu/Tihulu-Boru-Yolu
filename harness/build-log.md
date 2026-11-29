@@ -3412,3 +3412,66 @@ resource exhaustion and concurrency). Its findings will be folded in on arrival.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — Nine orchestrator findings closed, CI green (head `ab5a06b`, run `46213248883`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`91ac3d7..e47fc14..ab5a06b`. Remote head re-verified with `git ls-remote` →
+`ab5a06b3046543d10bfaad953a5ed5ceeb8e2305`, identical to local.
+
+**The audit.** A ninth sub-audit probed `boru/core.py`, `boru/pipeline.py` and
+`boru/queue.py`. **9 defects confirmed**, ~20 properties verified clean — among
+them the central invariant, which **held across a 1800-combination sweep** of 60
+constructible policies x 30 contract-valid envelopes: no task is ever dispatched
+with axes wider than the approved policy, and `LOCAL_ONLY` can never select or
+reach a cloud provider under any failure or fallback chain.
+
+**The two that touch a stated invariant rather than availability:**
+
+* **D2 (HIGH) — the wildcard boundary fallback ignored the payload's data
+  class.** `_boundary_declared` asked its fallback with `data_class="none"`
+  unconditionally, so the wildcard always answered "no data crosses here" and a
+  payload carrying real content was **delivered to a cloud recipient**. Verified
+  before the fix with a real loopback cloud endpoint: the raw goal text left the
+  process, `guard.uses('t1')=0, guard.uses('*')=1`. Aggravated by structure —
+  `submit()` refuses every `consent_reference`, so a task-scoped data-carrying
+  declaration is unreachable and the only reachable cloud declaration was the
+  one meaning "no data". After the fix, the same probe delivers nothing and the
+  task is held with `data_class_not_declared`, while a local/worker direction
+  (which crosses no trust boundary) still dispatches on its declared direction
+  alone. The hold reason is mapped onto this module's own vocabulary so an audit
+  row distinguishes an undeclared direction from one declared too narrowly.
+* **D1 (HIGH) — one accepted envelope permanently disabled the orchestrator.** A
+  pre-flight refusal inside `_run` (a payload that cannot be compacted to the
+  configured bound, a `token_budget` the ledger refuses as a float) raised out of
+  the public API, left the task in `QUEUED`, and every later `dispatch_next()`
+  raised again — so every *other* task starved. Now a per-task HOLD with a
+  stable reason; the healthy task beside it still ran.
+
+**Fixed, plus five more:** `scheduler.ready()` returned a task already in
+`REVIEW`, so `dispatch_ready` ran the first plan task and then reported "nothing
+dispatchable" while `blocked()` said "nothing blocked" (D5); `cancel()` released
+the budget reservation unconditionally, so a cancel racing an in-flight dispatch
+raised out of `dispatch_next()` and lost the reply (D3); `cancel()` returned the
+pre-cancel state, so a UI echoing it showed a cancelled task as still running
+(D4); idle eviction unloaded a model an in-flight task was using (D6, latent);
+`dispatch(task_id)` scanned the 32-row window and silently skipped queued tasks
+past it (D7); `submit(None)` raised a bare `AttributeError` (D8); and a lost
+compare-and-set surfaced to dashboard callers as `StoreError` (D9 — a verified
+ten-thread run now produces **zero** `StoreError`s and 46 typed
+`VerificationError`s for tasks another thread had already decided, with nothing
+left in an in-flight state).
+
+**Recorded, not changed:** `TaskStore.transition` never consults
+`can_transition` — it is a bare compare-and-set, so the state machine is enforced
+only by core's call sites. Tightening it would change the store's contract for
+every caller, so it is a documented design boundary rather than an agent fix.
+
+**Verification:** `unittest discover -s tests` **953 tests OK** (943 + 10);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
