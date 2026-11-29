@@ -3573,3 +3573,65 @@ without re-deriving it.
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — The owner's provider credential surface built, CI green (head `7184a41`, run `46221268804`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`4d646bd..90859f7..7184a41`. Remote head re-verified with `git ls-remote` →
+`7184a417ac0608c918d5f97c2caa52caeff0b796`, identical to local.
+
+**The request.** The owner asked for a program-internal way to register model
+providers - "login with OpenAI / Gemini / Anthropic" style, plus the Chinese
+models if they exist, and a surface to enter the key. This builds it out of the
+repository's own primitives rather than a parallel mechanism.
+
+**`boru/login.py` - a bounded catalogue of 14 providers.**
+5 international (OpenAI, Anthropic, Google Gemini, Mistral, Groq), 7 Chinese-market
+(DeepSeek, Moonshot/Kimi, Zhipu GLM, Alibaba Qwen, MiniMax, Baidu Qianfan, 01.AI
+Yi) and 2 local (Jan, mock). Each non-local entry carries its official docs URL,
+its key-creation URL, a suggested env-var name and two known model ids.
+
+**Honesty point, stated in the catalogue itself:** every non-local entry is
+`method=api_key`, because that is what those developer APIs actually use. A
+browser "login with X" session is cookie/token scraping, which `AGENTS.md`
+forbids. The catalogue's own note says so, so an owner is never led to expect a
+session they cannot have.
+
+**Three registration shapes, all in the CLI's existing JSON convention:**
+* `boru login --list` - the catalogue, then stop; no credential is read.
+* `boru login --provider X --token-env NAME` - **nothing is written.** Only the
+  *name* of an environment variable the owner exports themselves, which is the
+  shape `CloudProvider` already speaks and the one that keeps the secret off
+  every disk.
+* `boru login --provider X --store-in-vault` - the key is read with `getpass`
+  (never echoed) and stored owner-only. `getpass` is the injectable seam, so the
+  tests drive exactly the path an owner drives; an empty answer is a refusal.
+
+**Storage is two deliberately separate files.** The existing `TokenVault` records
+the auditable metadata (provider, account, scopes, expiry, security level) and
+still never a secret. A new `boru/auth/secrets.py` is the opt-in secret store:
+one file per handle in an owner-only directory, `0600`, written atomically, with a
+bounded credential, a hostile-handle guard (no separator, no traversal, no
+dot-only names) and a revocation that unlinks. Keeping them apart means the
+metadata an owner reviews never carries the value, and the value is never
+readable through a listing. `CloudProvider` reads from either an env-var *name* or
+the secret store, refuses both together, and consults the handle registry
+*before* reading a secret.
+
+**Two real defects found while wiring it end to end, both fixed:**
+* revoking a handle left the credential on disk, so a revoked credential still
+  authenticated - the same revocation gap the receipt audit found in round 3,
+  now closed in both directions;
+* a `--token-env` registration, which writes nothing, was still creating the
+  vault directory.
+
+**Verification:** `unittest discover -s tests` **978 tests OK** (957 + 21);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean;
+42/42 on the end-to-end probe (catalogue, getpass entry, 0600 storage, the
+two-store split, provider authentication, and revocation in both layers).
+`tests/test_login.py` (14) and `tests/test_cli.py::LoginCommandTests` (7) are new.
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
