@@ -5,7 +5,7 @@ can run or a file/test you can read; nothing is asserted without a pointer.
 
 - Repository: https://github.com/Tihulu/Tihulu-Boru-Yolu
 - Branch under review: `p1/boru-core-vertical-slice`
-- Code head under review: `c4f5f03c0a9ec2355244e0026c1f2bb2643ba4ab`
+- Code head under review: `90859f7a43a11b919967f21ed00b8c497e535f3f`
   (the head this package describes; the pin must name this revision exactly, or
   every intervening change must live under `docs/` or `harness/` — the F20
   contract in `tests/test_rereview_regressions.py` asserts exactly that, and
@@ -29,7 +29,7 @@ git clone https://github.com/Tihulu/Tihulu-Boru-Yolu.git
 cd Tihulu-Boru-Yolu
 git checkout p1/boru-core-vertical-slice
 python3 scripts/check_project.py     # expected: PASS (30 documents + sample policy invariants)
-python3 -m unittest discover -s tests   # expected: Ran 957 tests ... OK
+python3 -m unittest discover -s tests   # expected: Ran 978 tests ... OK
 PYTHONPATH=. python3 tests/test_review_regressions.py   # expected: Ran 20 tests ... OK
 PYTHONPATH=. python3 tests/test_rereview_regressions.py  # expected: Ran 20 tests ... OK
 PYTHONPATH=. python3 tests/test_review3_regressions.py   # expected: Ran 26 tests ... OK
@@ -45,7 +45,7 @@ python3 -m boru harness verify --json   # expected: {"checked": 0, "ok": true, "
 python3 -m boru harness review             # expected: no task awaits review; {"accepted": 0, "rejected": 0}
 ~~~
 
-Observed result on the head commit: **PASS / 957 tests / exit 0** (local run of
+Observed result on the head commit: **PASS / 978 tests / exit 0** (local run of
 `check_project.py`, the full suite, `scripts/evidence.py`, `boru doctor` and
 `boru demo`); the same suite passed in CI on this head (the run recorded for it
 in `harness/build-log.md`). If any of these fail on your run, that is a finding.
