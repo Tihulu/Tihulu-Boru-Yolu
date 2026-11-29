@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
-from .errors import PolicyViolation
+from .errors import ContractError, PolicyViolation
+from .policy import DISCLOSURE_LEVELS, bounded_number
 from .policy import DISCLOSURE_LEVELS
 from .types import FORBIDDEN_RESULT_KEYS
 
@@ -133,7 +134,9 @@ def _value_error(value: Any, depth: int = 0) -> Optional[str]:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        if isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 10 ** 12:
+        try:
+            bounded_number(value, "count", 0, 10 ** 12)
+        except ContractError:
             return "count is out of the bounded range"
         return None
     if isinstance(value, str):
@@ -197,7 +200,10 @@ class ConsentStore:
                                     ("nonce", nonce, 64)):
             if not isinstance(value, str) or not value.strip() or len(value) > limit:
                 raise PolicyViolation(name + " must be a bounded non-empty string")
-        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not math.isfinite(expires_at):
+        try:
+            bounded_number(expires_at, "expires_at", 1.0, 4.0 ** 31)
+        except ContractError:
+            return False
             raise PolicyViolation("expires_at must be a finite timestamp")
         if grant_id in self._grants:
             # A grant id is immutable and globally unique: revocation cannot be

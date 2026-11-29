@@ -54,6 +54,32 @@ def _names(cls) -> tuple:
     return tuple(f.name for f in fields(cls))
 
 
+
+
+def bounded_number(value, label, low, high):
+    """Return *value* when it is a finite number inside ``[low, high]``.
+
+    The bound is compared **before** any float conversion.  ``math.isfinite``
+    raises a bare ``OverflowError`` on an integer too large for a float, and a
+    crash inside a validation gate fails the gate *open* with an unhandled
+    exception instead of the typed denial the caller is supposed to see.  An
+    adversarial sweep of every ``math.isfinite`` call site in the codebase found
+    twelve such gates; this one helper closes the class for all of them.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(label + " must be a number")
+    if isinstance(value, int):
+        # An int is compared directly: no conversion, no OverflowError.
+        if not low <= value <= high:
+            raise ContractError(label + " must be in {}..{}".format(low, high))
+        return value
+    # A float has already been converted, so isfinite is safe on it.
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ContractError(label + " must be finite")
+    if not low <= value <= high:
+        raise ContractError(label + " must be in {}..{}".format(low, high))
+    return value
+
 @dataclass(frozen=True)
 class Policy:
     """Immutable snapshot of the four policy axes.

@@ -16,7 +16,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from ..errors import ConfigurationError
+from ..errors import ConfigurationError, ContractError
+from ..policy import bounded_number
 
 #: Zero-width, BOM and bidirectional-override characters: they carry no identity
 #: meaning and are used to make two distinct identifiers look alike (D7).
@@ -173,8 +174,10 @@ class TokenVault:
         """A finite, positive, sane timestamp or nothing at all."""
         if value is None:
             return None
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ConfigurationError("expires_at must be a finite timestamp")
+        try:
+            bounded_number(value, "expires_at", 1.0, 4.0 ** 31)
+        except ContractError:
+            raise ConfigurationError("expires_at must be a finite timestamp") from None
         stamp = time.time() if now is None else float(now)
         horizon = stamp + MAX_EXPIRY_YEARS * 366 * 86400
         if not 0 < float(value) <= horizon:

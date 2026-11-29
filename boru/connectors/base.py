@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ..errors import ContractError
+from ..policy import bounded_number
+
 
 
 class Capability(str, Enum):
@@ -129,8 +132,11 @@ class Grant:
             value = getattr(self, name)
             # A nonfinite timestamp makes every expiry comparison false, so the
             # grant would never expire: refuse it at construction.
-            if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                    or not math.isfinite(value) or value <= 0:
+            try:
+                # Bounded before any conversion: an expiry of 10**400 raised a
+                # bare OverflowError out of math.isfinite (audit round 8).
+                bounded_number(value, name, 1.0, 4.0 ** 31)
+            except ContractError:
                 errors.append(name + " must be a finite positive timestamp")
         if isinstance(self.issued_at, (int, float)) and isinstance(self.expires_at, (int, float)) \
                 and self.expires_at <= self.issued_at:

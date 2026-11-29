@@ -18,7 +18,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .errors import PolicyViolation
+from .errors import ContractError, PolicyViolation
+from .policy import bounded_number
 from .providers.base import ChatMessage
 
 #: Deterministic character heuristic used only for bounded estimates.
@@ -33,6 +34,9 @@ MAX_TOKEN_CEILING = 10 ** 12
 MAX_COST_CEILING_USD = 10.0 ** 9
 #: Cooldown state is bounded like every other map in Boru Core (finding D8).
 MAX_COOLDOWNS = 1024
+#: The same cost ceiling the Policy uses, so a recorded cost is bounded by the
+#: same magnitude a configured ceiling can name.
+MAX_COST_BUDGET_USD = 10.0 ** 9
 
 
 def estimate_tokens(text: str) -> int:
@@ -203,8 +207,10 @@ class BudgetLedger:
         reported_cost = None
         if cost_usd is not None:
             # D5: a negative cost is a *credit* that offsets other spend.
-            if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) \
-                    or not math.isfinite(cost_usd) or cost_usd < 0:
+            try:
+                bounded_number(cost_usd, "cost_usd", 0.0, MAX_COST_BUDGET_USD)
+            except ContractError:
+                raise PolicyViolation("cost_usd must be a non-negative finite number") from None
                 raise PolicyViolation("cost_usd must be a non-negative finite number")
             reported_cost = float(cost_usd)
         previous_total = entry.get("observed_total") or 0
@@ -276,8 +282,10 @@ class CooldownTracker:
 
         key = self._key(provider, model_id)
         stamp = time.time() if now is None else now
-        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
-            raise PolicyViolation("now must be a finite timestamp")
+        try:
+            stamp = bounded_number(stamp, "now", 1.0, 4.0 ** 31)
+        except ContractError:
+            raise PolicyViolation("now must be a finite timestamp") from None
         duration = self.seconds if seconds is None else seconds
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 1 <= duration <= 3600:
             raise PolicyViolation("cooldown seconds must be 1..3600")

@@ -16,7 +16,8 @@ from typing import Any, List, Optional, Tuple
 from .boundary import (BOUNDARIES, DATA_CLASSES, MAX_REFERENCE_CHARS, RECIPIENTS,
                              Classification)
 from .errors import ConfigurationError
-from .policy import Policy
+from .errors import ContractError
+from .policy import Policy, bounded_number
 from .resources import DEFAULT_MODE, ResourceMode, ResourceProfile, profile_for
 
 CONFIG_VERSION = 1
@@ -51,9 +52,15 @@ def _int(value: Any, label: str, low: int, high: int) -> int:
 
 
 def _positive_float(value: Any, label: str, low: float, high: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= float(value) <= high:
-        raise ConfigurationError(label + " must be a finite number between {} and {}".format(low, high))
-    return float(value)
+    """A bounded float, or a typed ConfigurationError.
+
+    Bounded before any conversion: a value of 10**400 raised a bare
+    OverflowError out of math.isfinite (audit round 8).
+    """
+    try:
+        return bounded_number(value, label, low, high)
+    except ContractError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 def _text(value: Any, label: str, limit: int = 256) -> str:

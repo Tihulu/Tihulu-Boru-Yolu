@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .audit import RejectionLedger
-from .errors import PolicyViolation
+from .errors import ContractError, PolicyViolation
+from .policy import bounded_number
 
 POLICY_REVISION = 1
 MAX_RESOURCE_ALIASES = 8
@@ -82,7 +83,9 @@ class SandboxGrant:
             errors.append("field_disclosures must be a bounded tuple")
         for name in ("issued_at", "expires_at"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            try:
+                bounded_number(value, name, 1.0, 4.0 ** 31)
+            except ContractError:
                 errors.append(name + " must be a finite timestamp")
         if isinstance(self.issued_at, (int, float)) and isinstance(self.expires_at, (int, float)) \
                 and self.expires_at <= self.issued_at:

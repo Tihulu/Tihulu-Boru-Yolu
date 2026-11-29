@@ -25,7 +25,8 @@ import tempfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, ContractError
+from .policy import bounded_number
 
 DEFAULT_TTL_SECONDS = 900.0
 MAX_WORKERS = 8
@@ -48,6 +49,15 @@ def _worker_id(value: Any) -> str:
     if value.startswith(".") or value.startswith("-"):
         raise ConfigurationError("worker_id must not start with a separator-like character")
     return value
+
+
+def _bounded_ttl(value: Any) -> bool:
+    """A TTL in 1..86400 seconds, bounded before any float conversion."""
+    try:
+        bounded_number(value, "ttl_seconds", 1.0, 86400.0)
+    except ContractError:
+        return False
+    return True
 
 
 def _scope(value: Any) -> str:
@@ -119,7 +129,7 @@ class WorkerRegistry:
 
     def __init__(self, path: Optional[str] = None, *, ttl_seconds: float = DEFAULT_TTL_SECONDS) -> None:
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) \
-                or not math.isfinite(ttl_seconds) or not 1.0 <= ttl_seconds <= 86400:
+                or not _bounded_ttl(ttl_seconds):
             raise ConfigurationError("ttl_seconds must be 1..86400")
         self.ttl_seconds = float(ttl_seconds)
         self._dir = self._resolve_dir(path)
@@ -328,10 +338,11 @@ class WorkerRegistry:
             return False
         if now is None:
             stamp = time.time()
-        elif isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now) or now <= 0:
-            return False
         else:
-            stamp = float(now)
+            try:
+                stamp = bounded_number(now, "now", 1.0, 4.0 ** 31)
+            except ContractError:
+                return False
         if stamp >= record.expires_at:
             return False
         stored = self._secrets.get(worker_id)

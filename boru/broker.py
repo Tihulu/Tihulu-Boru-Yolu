@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .authorization import AuthorizationReceipt, ClockSkewError, trusted_now
+from .errors import ContractError
+from .policy import bounded_number
 from .audit import RejectionLedger, safe_identifier
 from .authorization import AuthorizationReceipt, derive_key, sign
 from .errors import PolicyViolation
@@ -223,6 +225,22 @@ class OperationRequest:
         return errors
 
 
+def _bounded_ttl(value: Any) -> bool:
+    """A receipt TTL in 1..3600 seconds, bounded before any conversion.
+
+    A ``None``, a bool, a non-number and an out-of-range value are all one
+    refusal here, because the caller's own contract is a single
+    ``PolicyViolation`` (audit round 8).
+    """
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        bounded_number(value, "receipt_ttl_seconds", 1.0, 3600.0)
+    except ContractError:
+        return False
+    return True
+
+
 class Broker:
     """Fail-open never: fail-closed authorization decisions, with receipts."""
 
@@ -237,9 +255,7 @@ class Broker:
             raise PolicyViolation("a consent store is required to authorize")
         if scopes.validate():
             raise PolicyViolation("resource allowlist is invalid")
-        if receipt_ttl_seconds is None or isinstance(receipt_ttl_seconds, bool) \
-                or not isinstance(receipt_ttl_seconds, (int, float)) \
-                or not math.isfinite(receipt_ttl_seconds) or not 1.0 <= receipt_ttl_seconds <= 3600:
+        if not _bounded_ttl(receipt_ttl_seconds):
             raise PolicyViolation("receipt_ttl_seconds must be 1..3600")
         # The consent recipient is the owner-configured subject every grant is
         # bound to.  A broker that does not know it cannot authorize: without

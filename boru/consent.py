@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional
 
 from .audit import safe_identifier
 from .authorization import ClockSkewError, trusted_now
-from .errors import ConfigurationError
+from .errors import ConfigurationError, ContractError
+from .policy import bounded_number
 
 #: 3 adds global grant-id uniqueness (F12) and the alias binding (F03).
 SCHEMA_VERSION = 3
@@ -50,6 +51,15 @@ class _null:
 
     def __exit__(self, *exc_info: Any) -> None:
         return None
+
+
+def _bounded_ttl(value: Any) -> bool:
+    """A TTL in 1..86400 seconds, bounded before any float conversion."""
+    try:
+        bounded_number(value, "ttl_seconds", 1.0, 86400.0)
+    except ContractError:
+        return False
+    return True
 
 
 def _stamp(value: Any, label: str) -> float:
@@ -93,7 +103,7 @@ class ConsentStore:
                  ttl_seconds: float = DEFAULT_TTL_SECONDS) -> None:
         self._path = self._resolve(path)
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) \
-                or not math.isfinite(ttl_seconds) or not 1.0 <= ttl_seconds <= 86400:
+                or not _bounded_ttl(ttl_seconds):
             raise ConfigurationError("ttl_seconds must be 1..86400")
         self.ttl_seconds = float(ttl_seconds)
         if self._path and not os.path.exists(self._path):

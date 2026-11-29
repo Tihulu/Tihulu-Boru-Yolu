@@ -23,7 +23,8 @@ from typing import Any, Dict, Sequence, Tuple
 
 import time
 
-from .errors import PolicyViolation
+from .errors import ContractError, PolicyViolation
+from .policy import bounded_number
 
 #: How far a caller-supplied clock may sit from this process's own clock and
 #: still be believed for an expiry decision.  A test seam needs to nudge the
@@ -47,8 +48,10 @@ def trusted_now(now: Any = None, *, label: str = "now") -> float:
     """
     if now is None:
         return time.time()
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
-        raise ClockSkewError(label + " must be a finite number")
+    try:
+        bounded_number(now, label, 1.0, 4.0 ** 31)
+    except ContractError:
+        raise ClockSkewError(label + " must be a finite number") from None
     reference = time.time()
     if abs(float(now) - reference) > MAX_CLOCK_SKEW_SECONDS:
         raise ClockSkewError(
@@ -179,7 +182,11 @@ class AuthorizationReceipt:
             errors.append("resource must be named by an opaque token")
         for name in ("issued_at", "expires_at"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            try:
+                # A bound first, a conversion second: a timestamp of 10**400
+                # raised a bare OverflowError out of math.isfinite (audit round 8).
+                bounded_number(value, name, 1.0, 4.0 ** 31)
+            except ContractError:
                 errors.append(name + " must be a finite number")
         if not errors and self.expires_at <= self.issued_at:
             errors.append("expires_at must follow issued_at")

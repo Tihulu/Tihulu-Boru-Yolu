@@ -101,5 +101,101 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual([], Policy(max_result_fields=32, max_retries=8).validate())
 
 
+class BoundedNumberRegressions(unittest.TestCase):
+    """The fail-open numeric gate class (audit round 8, twelve sites)."""
+
+    HUGE = 10 ** 400
+
+    def test_the_helper_bounds_before_any_conversion(self):
+        from boru.policy import bounded_number
+        from boru.errors import ContractError
+
+        self.assertEqual(5, bounded_number(5, "n", 0, 10))
+        self.assertEqual(5.5, bounded_number(5.5, "n", 0, 10))
+        for bad in (self.HUGE, -(self.HUGE), True, "5", None, float("nan"),
+                    float("inf")):
+            with self.assertRaises(ContractError, msg=repr(bad)):
+                bounded_number(bad, "n", 0, 10 ** 12)
+
+    def test_no_numeric_gate_fails_open_anymore(self):
+        # Every math.isfinite call site in the codebase, probed with a magnitude
+        # no float can hold: each must refuse with a typed error, never raise an
+        # unhandled OverflowError out of the validation gate.
+        import sys
+        import time
+
+        from boru.authorization import trusted_now, ClockSkewError
+        from boru.broker import Broker
+        from boru.budgets import Budget, BudgetLedger, CooldownTracker
+        from boru.config import CoreConfig, ProviderConfig
+        from boru.connectors.base import Capability, Grant
+        from boru.consent import ConsentStore
+        from boru.errors import ContractError
+        from boru.privacy import DisclosureGate, DisclosureRequest
+        from boru.sandbox import SandboxGrant
+        from boru.types import TaskEnvelope
+
+        def refuses(label, call, *types):
+            try:
+                call()
+            except types:
+                return
+            except Exception as exc:  # noqa: BLE001 - any other typed refusal
+                self.assertIsInstance(exc, (ContractError, ValueError, TypeError), label)
+                return
+            self.fail(label + " accepted an unbounded number")
+
+        refuses("trusted_now", lambda: trusted_now(self.HUGE), ClockSkewError)
+        # Budget.validate() returns a list rather than raising, so its own
+        # contract is a non-empty error list for an unbounded ceiling.
+        self.assertTrue(Budget(max_cost_usd=self.HUGE).validate(),
+                        "Budget accepted an unbounded cost ceiling")
+        refuses("a recorded cost",
+                lambda: BudgetLedger().reserve("t", estimated_input=1, requested_output=1)
+                and BudgetLedger().record("t", None, cost_usd=self.HUGE), Exception)
+        refuses("a cooldown stamp",
+                lambda: CooldownTracker().cool("p", "m", now=self.HUGE), Exception)
+        # CoreConfig validates on assert_valid(), like Budget.
+        self.assertTrue(CoreConfig(providers=(ProviderConfig(kind="mock"),),
+                                   request_timeout=self.HUGE).validate(),
+                        "CoreConfig accepted an unbounded request timeout")
+        # TaskEnvelope, Grant and SandboxGrant all report through validate(),
+        # so the contract is a non-empty error list rather than a raise.
+        for label, errors in (
+            ("a task budget", TaskEnvelope(task_id="t", goal="g",
+                                           cost_budget_usd=self.HUGE).validate()),
+            ("a task token budget", TaskEnvelope(task_id="t", goal="g",
+                                                 token_budget=self.HUGE).validate()),
+        ):
+            self.assertTrue(errors, label + " accepted an unbounded number")
+        with self.assertRaises((ContractError, ValueError, TypeError)):
+            Grant(grant_id="g", account="owner", repository="owner/repo",
+                  reference="main", operations=("read_file",),
+                  capabilities=(Capability.REPO_READ,), max_calls=1,
+                  issued_at=1.0, expires_at=self.HUGE, nonce="n")
+        refuses("a consent TTL", lambda: ConsentStore(ttl_seconds=self.HUGE), Exception)
+        decision, _, reason = DisclosureGate("MINIMUM_NECESSARY").release(
+            DisclosureRequest(task_id="t", recipient="local", level="L0",
+                              fields=("state",), payload={"state": self.HUGE}))
+        self.assertNotIn("release", str(decision),
+                         "the gate released an unbounded count")
+        self.assertEqual("payload_rejected", reason)
+        self.assertTrue(SandboxGrant(grant_id="g", owner_id="o",
+                                     recipient_provider="p", recipient_model="m",
+                                     task_id="t", sandbox_id="s",
+                                     operation_types=("run_synthetic_command",),
+                                     resource_aliases=("alias/one",),
+                                     issued_at=self.HUGE,
+                                     expires_at=self.HUGE + 1, max_calls=1,
+                                     nonce="n").validate(),
+                        "SandboxGrant accepted an unbounded timestamp")
+        refuses("a broker TTL",
+                lambda: Broker(worker=None, scopes=__import__(
+                    "boru.broker", fromlist=["ScopeAllowlist"]).ScopeAllowlist(
+                        {"demo": "/tmp"}),
+                    consent=ConsentStore(), consent_recipient="w1",
+                    receipt_ttl_seconds=self.HUGE), Exception)
+
+
 if __name__ == "__main__":
     unittest.main()

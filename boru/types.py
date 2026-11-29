@@ -16,6 +16,7 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 from .errors import ContractError
 from .policy import (
     CLOUD_SHELL_PROFILES,
+    bounded_number,
     LOCAL_PROVIDERS,
     DISCLOSURE_LEVELS,
     EXECUTION_PROFILES,
@@ -42,6 +43,8 @@ MAX_DURATION_MS = 365 * 24 * 3600 * 1000
 #: real run could ever justify.
 MAX_TOKEN_BUDGET = 10 ** 9
 MAX_COST_BUDGET_USD = 10.0 ** 6
+#: A task's spend floor: a budget may legitimately be a fraction of a cent.
+MIN_COST_BUDGET_USD = 1e-6
 #: Typed payloads are shallow and small: depth, keys and values are bounded so
 #: a nested structure cannot smuggle unbounded or private content through.
 MAX_RESULT_DEPTH = 2
@@ -290,12 +293,16 @@ def _check_optional_id(value: Any, label: str) -> Optional[str]:
     return _check_str(value, label, limit=MAX_ENVELOPE_ID_CHARS)
 
 
-def _check_optional_positive(value: Any, label: str) -> Optional[float]:
+def _check_optional_positive(value: Any, label: str,
+                              low: float = 1.0, high: float = 10 ** 12) -> Optional[float]:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ContractError(label + " must be a positive number")
-    return float(value)
+    try:
+        # Bounded before any conversion: a budget of 10**400 raised a bare
+        # OverflowError out of math.isfinite (audit round 8).
+        return float(bounded_number(value, label, low, high))
+    except ContractError:
+        raise ContractError(label + " must be a positive number in range") from None
 
 
 @dataclass(frozen=True)
@@ -394,8 +401,10 @@ class TaskEnvelope:
         errors.extend(_string_tuple_errors(self.capability_tags, "capability_tags"))
         errors.extend(_string_tuple_errors(self.allowed_agent_ids, "allowed_agent_ids"))
         try:
-            _check_optional_positive(self.token_budget, "token_budget")
-            _check_optional_positive(self.cost_budget_usd, "cost_budget_usd")
+            _check_optional_positive(self.token_budget, "token_budget",
+                                      1.0, MAX_TOKEN_BUDGET)
+            _check_optional_positive(self.cost_budget_usd, "cost_budget_usd",
+                                      MIN_COST_BUDGET_USD, MAX_COST_BUDGET_USD)
             if self.token_budget is not None and self.token_budget > MAX_TOKEN_BUDGET:
                 errors.append("token_budget exceeds the bounded limit of " + str(MAX_TOKEN_BUDGET))
             if self.cost_budget_usd is not None and self.cost_budget_usd > MAX_COST_BUDGET_USD:
