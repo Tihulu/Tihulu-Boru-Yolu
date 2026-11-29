@@ -225,5 +225,35 @@ class AcceptanceMatrixContractTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["total"], len(payload["rows"]))
 
 
+class ExitCodeRegressions(unittest.TestCase):
+    """D14: the exit code carries what the report actually proved."""
+
+    def _main(self, argv=()):
+        import contextlib
+        import io
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            return acceptance_matrix.main(list(argv))
+
+    def test_a_report_that_proved_nothing_exits_non_zero(self):
+        with mock.patch.object(acceptance_matrix, "_evidence",
+                               return_value={"checks": {}, "install": {}}), \
+             mock.patch.object(acceptance_matrix, "_listener", return_value={}), \
+             mock.patch.object(acceptance_matrix, "_demo", return_value={}):
+            self.assertEqual(3, self._main())
+
+    def test_a_partially_proved_report_exits_zero(self):
+        # A partial offline proof is exactly what this repository can produce
+        # without a clean image, so it is not a failure.
+        with mock.patch.object(acceptance_matrix, "_evidence",
+                               return_value=GOOD_EVIDENCE), \
+             mock.patch.object(acceptance_matrix, "_listener",
+                               return_value=GOOD_LISTENER), \
+             mock.patch.object(acceptance_matrix, "_demo",
+                               return_value=GOOD_DEMO):
+            self.assertEqual(0, self._main())
+
+
 if __name__ == "__main__":
     unittest.main()
