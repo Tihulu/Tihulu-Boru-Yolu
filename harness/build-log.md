@@ -3263,3 +3263,61 @@ Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
 
 **Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
 released; no HOLD gate touched.
+
+---
+
+### 2026-11-29 — The fail-open numeric-gate class closed across twelve sites, CI green (head `2c1b58f`, run `46207973761`)
+
+**Push executed by authorized local agent** (`jan-local/Qwen3_6-35B-A3B-UD-IQ4_XS`):
+`718e475..c9ee126..2c1b58f`. Remote head re-verified with `git ls-remote` →
+`2c1b58fafbfa6951cd01a3ae289cb3e4f06074b2`, identical to local.
+
+**The finding of this round was a class, not an instance.** A whole-codebase
+sweep of every ``math.isfinite`` call site (28 of them) found **twelve** validation
+gates that fail *open*: a number too large for a float raises a bare
+``OverflowError`` out of the gate instead of the typed denial the caller is
+supposed to see. Four instances had already been found one at a time in earlier
+rounds — ``types._payload_error``, ``budgets.Budget.validate``,
+``registry``/``router``, ``connectors/workflows`` — and each time I fixed the site
+and moved on. The sweep is the lesson: **the site was never the bug, the pattern
+was.**
+
+**One helper closes all twelve.** ``boru/policy.py`` gains ``bounded_number()``,
+which compares the bound **before** any float conversion and refuses bools,
+non-numbers, NaN, inf and out-of-range values with a typed ``ContractError``.
+``policy.py`` imports only ``errors``, so every other module can use it without an
+import cycle — verified by grepping the import graph first rather than assuming.
+
+The twelve sites now use it: ``authorization.trusted_now`` and the receipt's
+``issued_at``/``expires_at``; ``workers.valid(now)`` and the registry TTL; the
+consent store TTL; ``budgets.record``'s ``cost_usd`` and the cooldown stamp;
+``privacy``'s counted payload value and consent expiry; ``sandbox``'s grant
+timestamps; ``config._positive_float``; ``types``' ``token_budget`` and
+``cost_budget_usd``; a connector ``Grant``'s timestamps; ``auth/tokens``' vault
+expiry; and the broker's receipt TTL.
+
+**Two regressions from my own first attempt, both caught by the suite:**
+``_check_optional_positive`` used a floor of ``1.0``, which refused a legitimate
+``cost_budget_usd`` of ``0.0001`` — a fraction of a cent. The floors are now
+per-field (``MIN_COST_BUDGET_USD = 1e-6`` for cost, ``MAX_TOKEN_BUDGET`` for
+tokens). And ``broker._bounded_ttl`` raised a ``ContractError`` that escaped the
+constructor's single ``PolicyViolation`` contract, because ``ContractError`` was
+not imported there; the guard is now one refusal for ``None``, a bool, a
+non-number and an out-of-range value.
+
+**Pinned by ``BoundedNumberRegressions``** (2 tests, 941 total): the helper's own
+bounds, and all twelve sites probed with ``10**400``, each asserted against that
+module's own contract — a raise for some, a non-empty error list for the
+list-returning validators (``Budget``, ``CoreConfig``, ``TaskEnvelope``,
+``Grant``, ``SandboxGrant``), and a ``deny`` decision for the privacy gate. The
+probe now reports **17 clean, 0 fail-open crashes**.
+
+**F20 caught it again.** Run `46207795398` failed on the pin; re-pinned to
+`c9ee126…` with the 941-test count; run `46207973761` concluded **success**.
+
+**Verification:** `unittest discover -s tests` **941 tests OK** (939 + 2);
+`scripts/check_project.py` PASS; `python3 -m compileall -q scripts boru` clean.
+Durable verification loop still running (`~/.local/state/boru/autoloop.sh`).
+
+**Gate 1 state:** remains CLOSED — PASS. PR #14 stays draft; nothing merged or
+released; no HOLD gate touched.
